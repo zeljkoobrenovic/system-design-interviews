@@ -1,0 +1,3038 @@
+{
+  "title": "Governed Content Supply Chain on Adobe Workfront, AEM Assets and GenStudio — System Design",
+  "description": "Design the platform that takes content from request to published picture or advert, and back again when rights end or facts change, built with Adobe Workfront, Experience Manager Assets, Dynamic Media, GenStudio, Firefly and App Builder. The themes are one place for approval, rights metadata that fails safely, delivery by address, idempotent hand-offs, generated adverts without invented facts, and fast recall. Based on the fictional Averdine Appliances from the book 'ADOBE: Architecting Business Systems on Adobe's Platform'; product behaviour is as Adobe documented it in December 2026.",
+  "requirementsDiagram": [
+    "graph LR",
+    "  Ask[Request]",
+    "  Make[Make or generate]",
+    "  Approve[Approve one version]",
+    "  Use[Deliver to channels]",
+    "  Recall[Correct or withdraw]",
+    "  Ask --> Make",
+    "  Make --> Approve",
+    "  Approve --> Use",
+    "  Use --> Recall",
+    "  Recall --> Make"
+  ],
+  "capacityDiagram": [
+    "graph LR",
+    "  Pics[600 pictures a month]",
+    "  Meta[30 h of rights questions]",
+    "  Variants[60 variants]",
+    "  Gen[15 min to generate]",
+    "  Review[12 h to approve]",
+    "  Pics --> Meta",
+    "  Variants --> Gen",
+    "  Gen --> Review"
+  ],
+  "requirements": {
+    "functional": [
+      "Accept content requests and turn them into planned work with named approvers.",
+      "Record each approval against an exact version and use.",
+      "Store originals with product, licence, end date and approval, and refuse unknowns.",
+      "Deliver approved pictures to sites, shops, email and apps, and hand out files for print.",
+      "Generate advert variants whose facts come from the owning systems.",
+      "Find and withdraw every use of an asset or fact."
+    ],
+    "nonFunctional": [
+      "No unapproved or expired asset is delivered by address.",
+      "An approved correction reaches online channels in about ten minutes; an expiry within a day.",
+      "Approval history outlives projects, campaigns and tools.",
+      "Repeated or lost events neither duplicate nor lose work.",
+      "Publishing volume is planned from approver minutes.",
+      "Software, AI agents included, can never approve."
+    ]
+  },
+  "capacity": [
+    {
+      "label": "New pictures",
+      "value": "600 / month",
+      "note": "7,200 a year; at ~200 MB per original (assumed) about 1.4 TB a year"
+    },
+    {
+      "label": "Rights questions",
+      "value": "30 h / month",
+      "note": "600 x 3 min, most of one person's working week"
+    },
+    {
+      "label": "Variants per campaign",
+      "value": "60 tried, 24 kept",
+      "note": "The first campaign under the new conditions ran with 24"
+    },
+    {
+      "label": "Picture generation",
+      "value": "~15 min",
+      "note": "60 pictures at about 4 a minute"
+    },
+    {
+      "label": "Approval work",
+      "value": "12 h for 60, 4.8 h for 24",
+      "note": "4 min x 3 approvers each"
+    },
+    {
+      "label": "Correction by address",
+      "value": "~10 min",
+      "note": "Cache lifetime of the delivery network"
+    },
+    {
+      "label": "Expiry",
+      "value": "up to 24 h + cache",
+      "note": "Daily job, midnight by default"
+    },
+    {
+      "label": "Event retries",
+      "value": "24 h, journal 7 days",
+      "note": "So remember event ids for 8 days or longer"
+    },
+    {
+      "label": "Cost of a duplicate",
+      "value": "EUR 95 per photograph",
+      "note": "Why the product-created handler must be idempotent"
+    }
+  ],
+  "api": [
+    {
+      "method": "POST",
+      "path": "/v1/webhooks/workfront-approval",
+      "description": "App Builder action receiving a signed approval event.",
+      "request": "headers: x-adobe-event-id, x-adobe-digital-signature-1; { documentId }",
+      "response": "200 once stored, 5xx to be retried"
+    },
+    {
+      "method": "GET",
+      "path": "Workfront: /document/{id}",
+      "description": "Read the decision from its owner; the event is only a hint.",
+      "request": "(document id)",
+      "response": "{ version, approvals: [ { person, decision, at, use } ] }"
+    },
+    {
+      "method": "PATCH",
+      "path": "Assets API: /assets/{id}/metadata",
+      "description": "Set status and rights fields on one exact version.",
+      "request": "{ status: approved, approvedVersion: 4, sourceDoc }",
+      "response": "200, or 409 if a rights answer is unknown (rule in our handler)"
+    },
+    {
+      "method": "GET",
+      "path": "Dynamic Media: /adobe/assets/{assetId}/as/{name}.{format}",
+      "description": "Deliver the latest approved, unexpired rendition.",
+      "request": "?width=800",
+      "response": "image, or 404 if not approved or expired"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/facts:fill",
+      "description": "Fill named gaps from owning systems and refuse stray figures.",
+      "request": "{ productNo, template: '... [power] ...' }",
+      "response": "{ text, facts: [ { name, value, source, readAt } ] } or 422 { strayFigures }"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/usage?fact=power&product=BR-200",
+      "description": "Find every place that received a value.",
+      "request": "(query parameters)",
+      "response": "[ { place, channel, value, sentAt, owner } ]"
+    }
+  ],
+  "dataModel": [
+    {
+      "name": "approval",
+      "note": "Owned by Workfront; never edited by automation.",
+      "fields": [
+        {
+          "name": "document_id",
+          "type": "varchar"
+        },
+        {
+          "name": "version",
+          "type": "int"
+        },
+        {
+          "name": "approver",
+          "type": "varchar"
+        },
+        {
+          "name": "decision",
+          "type": "varchar"
+        },
+        {
+          "name": "approved_use",
+          "type": "varchar"
+        },
+        {
+          "name": "decided_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "asset_rights",
+      "note": "Beside the file in the library. Unknown is a value, empty is not.",
+      "fields": [
+        {
+          "name": "asset_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "product_no",
+          "type": "varchar"
+        },
+        {
+          "name": "basis_of_use",
+          "type": "varchar"
+        },
+        {
+          "name": "has_end_date",
+          "type": "varchar"
+        },
+        {
+          "name": "end_date",
+          "type": "date"
+        },
+        {
+          "name": "has_licence_text",
+          "type": "varchar"
+        },
+        {
+          "name": "status",
+          "type": "varchar"
+        },
+        {
+          "name": "source_document",
+          "type": "varchar"
+        }
+      ]
+    },
+    {
+      "name": "variant_fact",
+      "note": "Lineage of each inserted claim.",
+      "fields": [
+        {
+          "name": "variant_id",
+          "type": "varchar"
+        },
+        {
+          "name": "fact_name",
+          "type": "varchar"
+        },
+        {
+          "name": "value",
+          "type": "varchar"
+        },
+        {
+          "name": "source_system",
+          "type": "varchar"
+        },
+        {
+          "name": "read_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "usage_ledger",
+      "note": "Everything that left the library's control.",
+      "fields": [
+        {
+          "name": "usage_id",
+          "type": "uuid PK"
+        },
+        {
+          "name": "item_id",
+          "type": "varchar"
+        },
+        {
+          "name": "recipient",
+          "type": "varchar"
+        },
+        {
+          "name": "purpose",
+          "type": "varchar"
+        },
+        {
+          "name": "sent_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "until",
+          "type": "date"
+        },
+        {
+          "name": "withdrawn_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "handled_event",
+      "note": "Repeat detection, kept longer than any retry.",
+      "fields": [
+        {
+          "name": "event_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "result",
+          "type": "varchar"
+        },
+        {
+          "name": "expires_at",
+          "type": "timestamp"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "naive",
+      "title": "1. Naive: Shared Drive and a Yes by Email (the baseline)",
+      "description": [
+        "Designers save files on a shared drive. Country managers approve by replying to an email. Whoever needs a picture copies it.",
+        "For a team of five in one office this is enough, and adding tools would slow it down.",
+        "At 600 new pictures a month and 22 countries it fails in two ways. Version 3 of a poster is approved by email while version 4 is being reviewed, and 400 posters are printed from the wrong one. And a picture of a cook stays in use after the contract ended, because nobody had written the end date anywhere.",
+        "Both are missing records rather than careless people. An approval has to point at a version, and a picture has to carry its rights."
+      ],
+      "view": {
+        "nodes": [
+          "Requester",
+          "Designer",
+          "DAM",
+          "Channels",
+          "Offline"
+        ],
+        "links": [
+          "des-dam",
+          {
+            "from": "Designer",
+            "to": "Requester",
+            "label": "email: version 3 or 4?"
+          },
+          {
+            "from": "Requester",
+            "to": "DAM",
+            "label": "browse"
+          },
+          {
+            "from": "DAM",
+            "to": "Channels",
+            "label": "copied file"
+          },
+          {
+            "from": "DAM",
+            "to": "Offline",
+            "label": "copied file"
+          }
+        ],
+        "caption": "Files sit on a shared drive, approvals live in mailboxes, and every channel takes a copy.",
+        "highlight": [
+          "DAM"
+        ]
+      },
+      "decisionPrompt": "Somebody asks in spring who approved last autumn's poster, which version, and for which use. Where do you look?",
+      "whyNow": [
+        "The two failures define the two records the rest of the design protects: approval and rights."
+      ],
+      "concepts": [
+        {
+          "term": "Approval as a record",
+          "definition": "Who decided what, about which version, when and for which use.",
+          "whyItMatters": "'Approved' with no version attached approves nothing.",
+          "example": "Country manager, poster v4, 20 April, German print only."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Informality vs. evidence",
+          "description": "Email is quick, and neither a program nor a successor can read it.",
+          "chosen": "Talk anywhere. It counts once it has been entered."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Starting with better search.",
+          "why": "Search finds the picture; it cannot see that its contract ended in June.",
+          "instead": "Fix rights and approval records first."
+        }
+      ],
+      "recap": {
+        "before": "Nothing.",
+        "after": "Content gets made and used.",
+        "newRisk": "Wrong versions and expired rights, found by outsiders."
+      },
+      "aiVisual": "assets/generated/ai-visuals/steps/01-naive.jpg"
+    },
+    {
+      "id": "approve",
+      "title": "2. Let a Yes Count in One System",
+      "description": [
+        "Three Adobe products show a button marked 'approve', and they are good at different things. Workfront keeps decisions by named people on a version. AEM Assets acts on a status. GenStudio stops an unapproved draft but does not keep its comments and status after release.",
+        "Choose one as the record and make the others copies. Here it is Workfront: it knows the version, the use, the person and the deadline, and every approver can reach it.",
+        "A request becomes a project from a template that names approvers and time limits. Note that converting a request into a project removes the approval on the request. 'Should we make this?' and 'Is this file right?' are separate decisions.",
+        "Classify every connection by one question: does it carry the news of a yes, or can it make one? News may travel anywhere. The yes is given in one place."
+      ],
+      "options": [
+        {
+          "name": "Workfront holds the decision (default)",
+          "description": "All approvals are decisions on document versions in Workfront.",
+          "pros": [
+            "Version, person, use and time in one record.",
+            "Other systems can react to the event."
+          ],
+          "cons": [
+            "Every approver needs access, agencies included.",
+            "Moving from the older Proof tool to the newer review later means rebuilding automations."
+          ],
+          "view": {
+            "nodes": [
+              "Requester",
+              "Designer",
+              "Workfront",
+              "Approver"
+            ],
+            "links": [
+              "req-wf",
+              "des-wf",
+              "wf-app",
+              "app-wf"
+            ],
+            "caption": "Requests, versions and decisions all pass through Workfront.",
+            "highlight": [
+              "Workfront",
+              "Approver"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-approve-opt1.jpg"
+        },
+        {
+          "name": "Approve inside the asset library",
+          "description": "Use the review status in AEM Assets.",
+          "pros": [
+            "The library acts on it at once.",
+            "One system fewer for asset-only teams."
+          ],
+          "cons": [
+            "A status is a switch without the reasoning behind it.",
+            "A folder setting can approve everything uploaded, unseen."
+          ],
+          "view": {
+            "nodes": [
+              "Designer",
+              "DAM",
+              "Meta",
+              "Processing",
+              "Approver"
+            ],
+            "links": [
+              "des-dam",
+              "dam-proc",
+              "proc-dam",
+              "proc-meta",
+              "des-meta",
+              "app-meta"
+            ],
+            "caption": "Approvers set a status beside the file in the library.",
+            "highlight": [
+              "Meta"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-approve-opt2.jpg"
+        },
+        {
+          "name": "Approve where each item is made",
+          "description": "Adverts in GenStudio, pictures in the library, posters in Workfront.",
+          "pros": [
+            "No extra screen for anyone."
+          ],
+          "cons": [
+            "Three partial histories.",
+            "GenStudio alone does not keep the draft's approval record after release."
+          ],
+          "view": {
+            "nodes": [
+              "Requester",
+              "Designer",
+              "Workfront",
+              "Approver",
+              "GenStudio",
+              "DAM",
+              "Meta",
+              "Processing"
+            ],
+            "links": [
+              "req-wf",
+              "des-wf",
+              "wf-app",
+              "app-wf",
+              "des-dam",
+              "dam-proc",
+              "proc-dam",
+              "proc-meta",
+              "des-meta",
+              "app-meta",
+              "req-gen",
+              {
+                "from": "Approver",
+                "to": "GenStudio",
+                "label": "approve draft"
+              }
+            ],
+            "caption": "Each tool keeps its own approvals.",
+            "highlight": [
+              "GenStudio",
+              "Meta",
+              "Workfront"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-approve-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "The library says 'approved' and Workfront says 'needs work'. Which one wins, and why?",
+      "whyNow": [
+        "Automation can only carry a decision if everyone agrees where it is made."
+      ],
+      "concepts": [
+        {
+          "term": "System of decision vs. system of action",
+          "definition": "One records the choice; another enforces it.",
+          "whyItMatters": "Confusing them lets an automation approve.",
+          "example": "Workfront decides; the library's status opens delivery."
+        },
+        {
+          "term": "Reviewer vs. approver",
+          "definition": "Reviewers comment; approvers must choose and answer for it.",
+          "whyItMatters": "Mixing them stalls work or hides responsibility.",
+          "example": "An AI collaborator may review. It never approves."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Number of approvers vs. throughput",
+          "description": "Each stage adds protection and waiting.",
+          "chosen": "One stage per decision, not per department."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Modelling the organization chart as approval stages.",
+          "why": "Workfront allows 100 stages; needing many means nobody decides.",
+          "instead": "Name the decisions first, then their owners."
+        }
+      ],
+      "recap": {
+        "before": "Approvals in mailboxes.",
+        "after": "One versioned decision per item.",
+        "newRisk": "The file it points to still has no rights attached."
+      },
+      "view": {
+        "nodes": [
+          "Requester",
+          "Designer",
+          "Workfront",
+          "Approver"
+        ],
+        "links": [
+          "req-wf",
+          "des-wf",
+          "wf-app",
+          "app-wf"
+        ],
+        "caption": "Requests, versions and decisions all pass through Workfront.",
+        "highlight": [
+          "Workfront",
+          "Approver"
+        ]
+      },
+      "probeLinks": [
+        "wf-document-approvals"
+      ]
+    },
+    {
+      "id": "library",
+      "title": "3. A Library That Knows Its Rights",
+      "description": [
+        "On upload the file and the facts about it part ways at once. The original goes straight to the file store and asset microservices produce renditions. What is known about it goes into a metadata repository. They stay together only while the library serves the picture.",
+        "Four records matter: product shown, licence, end date and approval. The software treats empty fields unevenly. An empty approval blocks delivery by address. An empty end date or licence lets the picture through.",
+        "The library cannot tell 'no limit' from 'nobody looked', so the form must. Ask explicitly whether there is an end date and a licence text. 'Unknown' is an honest answer that keeps the picture unapproved.",
+        "One rule carries the weight: nobody sets an asset to approved while an agreed question is unanswered or unknown. At three minutes a picture, 600 pictures a month cost 30 hours. That is the price of knowing, so each field must serve a decision somebody can name."
+      ],
+      "view": {
+        "nodes": [
+          "Designer",
+          "Approver",
+          "DAM",
+          "Processing",
+          "Meta",
+          "PIM"
+        ],
+        "links": [
+          "des-dam",
+          "dam-proc",
+          "proc-dam",
+          "proc-meta",
+          "des-meta",
+          "app-meta",
+          {
+            "from": "PIM",
+            "to": "Meta",
+            "label": "product number"
+          }
+        ],
+        "caption": "Files and facts are stored separately. Product numbers come from the PIM; rights come from people who read contracts.",
+        "highlight": [
+          "Meta"
+        ]
+      },
+      "decisionPrompt": "The end-date field is empty. Does that mean the picture may be used for ever?",
+      "whyNow": [
+        "Approval and delivery rules are only as good as the metadata they read."
+      ],
+      "concepts": [
+        {
+          "term": "Absent vs. unknown vs. none",
+          "definition": "Three states that one empty field collapses into one.",
+          "whyItMatters": "Only 'none, checked by legal' is safe to treat as unlimited.",
+          "example": "Extra yes/no question: 'Is there an end date?'"
+        },
+        {
+          "term": "Fail-open metadata",
+          "definition": "A control that lets the asset through when its field is empty.",
+          "whyItMatters": "Most rights fields behave this way.",
+          "example": "Expiry date missing: the daily job never withdraws the picture."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Metadata completeness vs. contributor effort",
+          "description": "Every required field costs time and invites nonsense.",
+          "chosen": "Five fields and two yes/no questions, each tied to a decision."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Letting smart tags fill rights or model numbers.",
+          "why": "A tag describes what is visible. Contracts and model numbers are not.",
+          "instead": "Use tags for search only."
+        },
+        {
+          "trap": "Assuming 'required' blocks an upload.",
+          "why": "In folder forms it shows a warning sign.",
+          "instead": "Test each way in with an empty field, and enforce at approval."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "Legal must supply end dates for licensed pictures.",
+          "mitigation": "Ask whoever orders the picture for the contract at request time, not at upload."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A photographer's agent finds an expired picture on eleven country sites and sends an invoice",
+          "detection": "A claim letter, or a rights-tracking service",
+          "attractor": "Usage rights turn from an internal tidiness question into a cost with a counterparty and a deadline.",
+          "business": "Withdraw everywhere within a day and prove when it happened.",
+          "residue": "End date or 'none, checked' is a condition for approval, the daily job withdraws expired assets, and delivery by address lets one change reach every channel.",
+          "components": [
+            "Meta",
+            "DAM",
+            "DM",
+            "Channels",
+            "Ledger"
+          ],
+          "group": "Suppliers"
+        }
+      ],
+      "recap": {
+        "before": "Pictures without papers.",
+        "after": "Every approved asset carries product, rights, end date and approval.",
+        "newRisk": "Copies leave the library and forget all of it."
+      },
+      "probeLinks": [
+        "aem-assets-drm",
+        "aem-asset-microservices"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/03-library.jpg"
+    },
+    {
+      "id": "deliver",
+      "title": "4. Give an Address, Not a File",
+      "description": [
+        "Withdrawing the cook took one night on eleven websites and five weeks for fourteen loose copies. The sites were served by the library. The copies were not.",
+        "So channels store an address. Dynamic Media with OpenAPI delivers the latest version of an approved, unexpired asset, and its CDN keeps a copy for about ten minutes. A correction reaches all channels in minutes, and an expiry after the daily job.",
+        "Some channels cannot fetch: a printer, a trade fair, an agency's layout. They get a file through Content Hub, and the usage ledger records who received it, for what, and until when.",
+        "The price is a runtime dependency. Every page now needs the library's delivery service, and an approved mistake also spreads in minutes."
+      ],
+      "options": [
+        {
+          "name": "Deliver by address (default)",
+          "description": "Channels hold links; the delivery service checks approval and expiry.",
+          "pros": [
+            "One correction or withdrawal reaches every channel.",
+            "No hunt for copies."
+          ],
+          "cons": [
+            "Requires AEM Assets as a Cloud Service and a Dynamic Media entitlement.",
+            "Only the latest version is served, so last year's product needs an asset of its own."
+          ],
+          "view": {
+            "nodes": [
+              "DAM",
+              "Meta",
+              "Processing",
+              "DM",
+              "Channels"
+            ],
+            "links": [
+              "dam-proc",
+              "proc-dam",
+              "proc-meta",
+              "dam-dm",
+              "meta-dm",
+              "dm-ch"
+            ],
+            "caption": "Channels fetch pictures by address; status and end date travel with the link.",
+            "highlight": [
+              "DM"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-deliver-opt1.jpg"
+        },
+        {
+          "name": "Download with a ledger",
+          "description": "Content Hub hands out files and each copy is written down.",
+          "pros": [
+            "Works offline and for print.",
+            "Survives a library outage."
+          ],
+          "cons": [
+            "Recall means contacting people.",
+            "The ledger is only as good as the habit."
+          ],
+          "view": {
+            "nodes": [
+              "DAM",
+              "Meta",
+              "Processing",
+              "Hub",
+              "Offline",
+              "Ledger"
+            ],
+            "links": [
+              "dam-proc",
+              "proc-dam",
+              "proc-meta",
+              "dam-hub",
+              "meta-hub",
+              "hub-off",
+              "hub-ledger"
+            ],
+            "caption": "Partners download approved files and the ledger remembers who has them.",
+            "highlight": [
+              "Hub",
+              "Ledger"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-deliver-opt2.jpg"
+        },
+        {
+          "name": "Copy into each channel",
+          "description": "Each site and shop imports its own file.",
+          "pros": [
+            "No runtime dependency."
+          ],
+          "cons": [
+            "The copies outlive every rule.",
+            "This is how five weeks happen."
+          ],
+          "view": {
+            "nodes": [
+              "DAM",
+              "Channels",
+              "Offline"
+            ],
+            "links": [
+              {
+                "from": "DAM",
+                "to": "Channels",
+                "label": "import copy"
+              },
+              {
+                "from": "DAM",
+                "to": "Offline",
+                "label": "send copy"
+              }
+            ],
+            "caption": "Every channel keeps its own file.",
+            "highlight": [
+              "Channels"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-deliver-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "Legal wants a picture gone tonight. For each place it is used, who can remove it, and from where?",
+      "whyNow": [
+        "Rights are recorded; now they must travel with the picture."
+      ],
+      "concepts": [
+        {
+          "term": "Late binding of assets",
+          "definition": "The channel resolves the picture when it is shown, not when the page was built.",
+          "whyItMatters": "Policy changes apply to pages nobody has touched.",
+          "example": "Replace the image once and 22 sites follow."
+        },
+        {
+          "term": "Revocability",
+          "definition": "Whether you can take back what you handed out.",
+          "whyItMatters": "It is decided by the delivery method, not by the contract.",
+          "example": "A key can be disabled. A copy cannot."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Central control vs. central dependency",
+          "description": "One service can correct everything and can fail for everything.",
+          "chosen": "Use addresses online, with cached pages and a placeholder image for outages."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Expecting expiry to act at once.",
+          "why": "The job runs once a day, and then caches must empty.",
+          "instead": "Set the date a day early where a contract has no margin, and rehearse an urgent unpublish."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Delivery service throttles or is down",
+          "expectedBehavior": "Cached pictures keep showing; new ones fall back to a placeholder.",
+          "mitigation": "Sensible cache lifetimes and a tested placeholder in every channel."
+        },
+        {
+          "scenario": "A wrong picture is approved",
+          "expectedBehavior": "It appears everywhere within about ten minutes.",
+          "mitigation": "Withdraw the approval, which stops delivery by the same route, and keep the previous picture as an asset of its own."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A licence is cut short because the person in the picture becomes the centre of a scandal",
+          "detection": "News monitoring, or a call from corporate communications",
+          "attractor": "The picture becomes harmful within hours, whatever the contract says.",
+          "business": "Remove it everywhere the same evening, before it becomes the story.",
+          "residue": "Already survived. Delivery by address and the usage ledger were built for expired rights; an early withdrawal is the same operation with a different reason.",
+          "components": [
+            "Meta",
+            "DM",
+            "Channels",
+            "Hub",
+            "Ledger"
+          ],
+          "group": "Society",
+          "survived": true
+        }
+      ],
+      "recap": {
+        "before": "Files scattered by copying.",
+        "after": "Online use follows the library; offline use is written down.",
+        "newRisk": "Someone still copies the approval from Workfront to the library by hand."
+      },
+      "view": {
+        "nodes": [
+          "DAM",
+          "Meta",
+          "Processing",
+          "DM",
+          "Channels"
+        ],
+        "links": [
+          "dam-proc",
+          "proc-dam",
+          "proc-meta",
+          "dam-dm",
+          "meta-dm",
+          "dm-ch"
+        ],
+        "caption": "Channels fetch pictures by address; status and end date travel with the link.",
+        "highlight": [
+          "DM"
+        ]
+      },
+      "probeLinks": [
+        "aem-dm-openapi",
+        "aem-assets-drm"
+      ]
+    },
+    {
+      "id": "handoff",
+      "title": "5. Carry Decisions with Events",
+      "description": [
+        "The approval is made in Workfront and the library must act on it. A small handler reacts to the event, reads the approved version, finds that exact file, and sets its status.",
+        "Events arrive at least once, in any order, and sometimes not at all. So the handler checks the signature, treats the notice as a hint, and reads the current state. It remembers the event id, which is stable across retries, and not the delivery id, which is new each time.",
+        "It never guesses. No match, two matches or an 'unknown' rights field opens a task for a named person. A program that copies a decision must not make one.",
+        "Silence needs its own detector. Every morning a comparison reads both systems: approved versions without a marked asset, products without a photograph request. It uses nothing from the handler, so it notices when the handler is dead."
+      ],
+      "options": [
+        {
+          "name": "App Builder action on I/O Events (default)",
+          "description": "A code-based handler with state and tests.",
+          "pros": [
+            "Full control of matching, repeats and errors.",
+            "Sign-in and event delivery are included."
+          ],
+          "cons": [
+            "Code with an owner, runtime upgrades and logs kept for only seven days.",
+            "State expires after one day unless told otherwise."
+          ],
+          "view": {
+            "nodes": [
+              "Workfront",
+              "Events",
+              "Action",
+              "State",
+              "Meta",
+              "Tasks",
+              "Morning"
+            ],
+            "links": [
+              "wf-events",
+              "events-action",
+              "action-state",
+              "action-meta",
+              "action-wf",
+              "action-tasks",
+              "morn-wf",
+              "morn-meta",
+              "morn-tasks"
+            ],
+            "caption": "The approval event is verified, deduplicated and applied to one exact version, or becomes a task.",
+            "highlight": [
+              "Action",
+              "State",
+              "Morning"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-handoff-opt1.jpg"
+        },
+        {
+          "name": "Workfront Fusion scenario",
+          "description": "A visual automation that reacts to the same event.",
+          "pros": [
+            "Quick to build, and operations staff can read it."
+          ],
+          "cons": [
+            "40 minutes per run, and operations are metered.",
+            "Can be deactivated after repeated failures, so it also needs the morning check."
+          ],
+          "view": {
+            "nodes": [
+              "Workfront",
+              "Fusion",
+              "Meta",
+              "Tasks",
+              "Morning"
+            ],
+            "links": [
+              "morn-wf",
+              "morn-meta",
+              "morn-tasks",
+              {
+                "from": "Workfront",
+                "to": "Fusion",
+                "label": "approval event"
+              },
+              {
+                "from": "Fusion",
+                "to": "Workfront",
+                "label": "read document, approvers"
+              },
+              {
+                "from": "Fusion",
+                "to": "Meta",
+                "label": "set status"
+              },
+              {
+                "from": "Fusion",
+                "to": "Tasks",
+                "label": "no unique match"
+              }
+            ],
+            "caption": "A Fusion scenario plays the handler's role between Workfront and the library.",
+            "highlight": [
+              "Fusion"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-handoff-opt2.jpg"
+        },
+        {
+          "name": "Scheduled polling",
+          "description": "Every hour, ask Workfront for new approvals.",
+          "pros": [
+            "Simple, and catches up after an outage by itself."
+          ],
+          "cons": [
+            "Up to an hour late.",
+            "Must page through results and verify the count."
+          ],
+          "view": {
+            "nodes": [
+              "Workfront",
+              "Action",
+              "State",
+              "Meta",
+              "Tasks"
+            ],
+            "links": [
+              "action-state",
+              "action-meta",
+              "action-wf",
+              "action-tasks"
+            ],
+            "caption": "A job lists recent approvals and applies those not yet marked.",
+            "highlight": [
+              "Action"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-handoff-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "The same 'product created' event arrives twice. How many photographs do you pay for?",
+      "whyNow": [
+        "Two systems now depend on each other's state, so the link deserves engineering."
+      ],
+      "concepts": [
+        {
+          "term": "Event as hint",
+          "definition": "Use the notice only to learn that something changed, then read the truth from its owner.",
+          "whyItMatters": "It makes order and repeats harmless.",
+          "example": "Approved and withdrawn arrive reversed; reading the document gives the right answer both times."
+        },
+        {
+          "term": "Idempotent consumer",
+          "definition": "Handles a repeat without repeating the effect.",
+          "whyItMatters": "At-least-once delivery guarantees repeats.",
+          "example": "Event id stored for eight days, plus a look for an existing photo request before creating one."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Act on a best guess vs. stop and ask",
+          "description": "Guessing keeps work flowing and sometimes marks version 3.",
+          "chosen": "Apply only on exactly one match; everything else becomes a task."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Omitting the time to live on stored event ids.",
+          "why": "App State forgets after one day by default, and an old retry looks new.",
+          "instead": "Set it longer than the retry window plus the seven-day journal."
+        },
+        {
+          "trap": "Answering 200 before the notice is stored.",
+          "why": "A crash afterwards loses it, and nobody will send it again.",
+          "instead": "Store, answer, work, in that order."
+        }
+      ],
+      "flows": [
+        {
+          "name": "An approval reaches the library",
+          "note": "Repeats and mismatches end safely.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Workfront",
+                "label": "Workfront"
+              },
+              {
+                "id": "Events",
+                "label": "Adobe I/O Events"
+              },
+              {
+                "id": "Action",
+                "label": "App Builder Actions"
+              },
+              {
+                "id": "State",
+                "label": "App State"
+              },
+              {
+                "id": "Meta",
+                "label": "Asset Metadata Repository"
+              },
+              {
+                "id": "Tasks",
+                "label": "Exception Tasks"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Workfront",
+                "to": "Events",
+                "arrow": "->>",
+                "label": "version 4 approved"
+              },
+              {
+                "from": "Events",
+                "to": "Action",
+                "arrow": "->>",
+                "label": "notice, event id e-81"
+              },
+              {
+                "from": "Action",
+                "to": "Action",
+                "arrow": "->>",
+                "label": "verify signature"
+              },
+              {
+                "from": "Action",
+                "to": "State",
+                "arrow": "->>",
+                "label": "seen e-81?"
+              },
+              {
+                "type": "alt",
+                "label": "first time",
+                "messages": [
+                  {
+                    "from": "State",
+                    "to": "Action",
+                    "arrow": "-->>",
+                    "label": "no"
+                  },
+                  {
+                    "from": "Action",
+                    "to": "Workfront",
+                    "arrow": "->>",
+                    "label": "read document, version, approvers"
+                  },
+                  {
+                    "type": "alt",
+                    "label": "exactly one file, rights complete",
+                    "messages": [
+                      {
+                        "from": "Action",
+                        "to": "Meta",
+                        "arrow": "->>",
+                        "label": "mark v4 approved, clear v3"
+                      },
+                      {
+                        "from": "Action",
+                        "to": "Workfront",
+                        "arrow": "->>",
+                        "label": "note: marked in library"
+                      }
+                    ],
+                    "else": {
+                      "label": "none, two or unknown rights",
+                      "messages": [
+                        {
+                          "from": "Action",
+                          "to": "Tasks",
+                          "arrow": "->>",
+                          "label": "open task for library editor"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "from": "Action",
+                    "to": "State",
+                    "arrow": "->>",
+                    "label": "remember e-81 for 8 days"
+                  }
+                ],
+                "else": {
+                  "label": "repeat",
+                  "messages": [
+                    {
+                      "from": "State",
+                      "to": "Action",
+                      "arrow": "-->>",
+                      "label": "yes, done"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Action",
+            "State"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "The handler fails for two days",
+          "expectedBehavior": "Adobe retries for 24 hours, then drops the event; the journal keeps it for seven days.",
+          "mitigation": "The morning comparison lists the gap; replay from the journal is safe because the handler is idempotent."
+        },
+        {
+          "scenario": "A field is renamed in the event format",
+          "expectedBehavior": "Every event looks like an already seen empty id.",
+          "mitigation": "Reject events without an id loudly, and test handlers against announced format changes."
+        }
+      ],
+      "recap": {
+        "before": "People carried decisions between screens.",
+        "after": "Decisions travel in seconds, and silence shows the next morning.",
+        "newRisk": "Now a machine can produce sixty adverts before lunch."
+      },
+      "view": {
+        "nodes": [
+          "Workfront",
+          "Events",
+          "Action",
+          "State",
+          "Meta",
+          "Tasks",
+          "Morning"
+        ],
+        "links": [
+          "wf-events",
+          "events-action",
+          "action-state",
+          "action-meta",
+          "action-wf",
+          "action-tasks",
+          "morn-wf",
+          "morn-meta",
+          "morn-tasks"
+        ],
+        "caption": "The approval event is verified, deduplicated and applied to one exact version, or becomes a task.",
+        "highlight": [
+          "Action",
+          "State",
+          "Morning"
+        ]
+      },
+      "probeLinks": [
+        "wf-events",
+        "io-webhooks",
+        "io-journaling",
+        "app-builder-state",
+        "app-builder-limits",
+        "wf-fusion-modules",
+        "aem-assets-pim"
+      ]
+    },
+    {
+      "id": "generate",
+      "title": "6. Generate Variants Without Inventing Facts",
+      "description": [
+        "GenStudio makes sixty versions of one advert in minutes. One of them says 1,200 watts for a blender that has 900. The brand score passes it, because the tone is right and the score never looks at facts.",
+        "The rule is short: never ask the generator for a fact the company already knows. The text is generated with named gaps such as [power] and [price], and any other figure sends the variant back.",
+        "A company-built service fills the gaps from the PIM and the shop and stores product, value, source and date with the variant. Approvers see the finished text beside its sources.",
+        "Just before activation every value is read again. If one has changed, the gaps are refilled and the variant returns to the approver, because a changed text is a new version."
+      ],
+      "options": [
+        {
+          "name": "Generate around gaps, insert facts (default)",
+          "description": "Facts never pass through the model.",
+          "pros": [
+            "Wrong figures cannot be invented.",
+            "Each advert records what it claimed and where that came from."
+          ],
+          "cons": [
+            "A company-built service, and GenStudio's extension points must be tested for it.",
+            "Claims in words and pictures still need eyes."
+          ],
+          "view": {
+            "nodes": [
+              "Requester",
+              "GenStudio",
+              "Firefly",
+              "Hub",
+              "Facts",
+              "PIM",
+              "Commerce",
+              "Ledger",
+              "Workfront",
+              "Approver"
+            ],
+            "links": [
+              "req-wf",
+              "wf-app",
+              "app-wf",
+              "hub-ledger",
+              "req-gen",
+              "gen-firefly",
+              "hub-gen",
+              "gen-facts",
+              "facts-pim",
+              "facts-com",
+              "facts-wf",
+              "facts-ledger"
+            ],
+            "caption": "The model writes around gaps; the fact service fills them, records sources, and sends the finished variant for approval.",
+            "highlight": [
+              "Facts"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-generate-opt1.jpg"
+        },
+        {
+          "name": "Generate freely, then compare",
+          "description": "A checker finds figures in finished text and shows the PIM value beside them.",
+          "pros": [
+            "Easier to add to an existing process."
+          ],
+          "cons": [
+            "Misses 'twelve hundred' and 'our quietest yet'.",
+            "Finds errors instead of preventing them."
+          ],
+          "view": {
+            "nodes": [
+              "Requester",
+              "GenStudio",
+              "Firefly",
+              "Facts",
+              "PIM",
+              "Workfront",
+              "Approver"
+            ],
+            "links": [
+              "req-wf",
+              "wf-app",
+              "app-wf",
+              "req-gen",
+              "gen-firefly",
+              {
+                "from": "GenStudio",
+                "to": "Facts",
+                "label": "finished text"
+              },
+              {
+                "from": "Facts",
+                "to": "PIM",
+                "label": "look up each figure"
+              },
+              {
+                "from": "Facts",
+                "to": "Workfront",
+                "label": "text + PIM values"
+              }
+            ],
+            "caption": "The checker annotates each figure with the PIM's value.",
+            "highlight": [
+              "Facts",
+              "PIM"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-generate-opt2.jpg"
+        },
+        {
+          "name": "Human review only",
+          "description": "Approvers look facts up themselves.",
+          "pros": [
+            "Nothing to build."
+          ],
+          "cons": [
+            "After forty blenders nobody looks up the forty-first.",
+            "The one catch in September came from one person's habit."
+          ],
+          "view": {
+            "nodes": [
+              "Requester",
+              "GenStudio",
+              "Firefly",
+              "Workfront",
+              "Approver"
+            ],
+            "links": [
+              "req-wf",
+              "wf-app",
+              "app-wf",
+              "req-gen",
+              "gen-firefly",
+              {
+                "from": "GenStudio",
+                "to": "Workfront",
+                "label": "send to review"
+              }
+            ],
+            "caption": "Variants go straight to people.",
+            "highlight": [
+              "Approver"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-generate-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "The brand score is 96 out of 100. What does that tell you about the wattage?",
+      "whyNow": [
+        "Approval, rights and hand-offs exist, so machine output can enter the same controlled path."
+      ],
+      "concepts": [
+        {
+          "term": "Style score vs. fact check",
+          "definition": "A brand score measures conformity to written guidelines, not truth.",
+          "whyItMatters": "A fluent wrong number passes every style test.",
+          "example": "1,200 watts, on brand, wrong."
+        },
+        {
+          "term": "Reviewer-bounded throughput",
+          "definition": "Output that may be published is limited by approval minutes, not generation speed.",
+          "whyItMatters": "Generating beyond it buys text nobody may use.",
+          "example": "60 variants x 4 min x 3 approvers = 12 hours; the pictures took 15 minutes."
+        },
+        {
+          "term": "Provenance marks",
+          "definition": "Signed Content Credentials state how a file was made.",
+          "whyItMatters": "They say nothing about whether the claim is true, and delivery networks may strip them.",
+          "example": "Download the published picture and check that the marks are still there."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "More variants vs. reviewed variants",
+          "description": "Extra variants may find a better headline and always cost review time.",
+          "chosen": "Start with the number your approvers can check: 24, not 60."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Typing product facts into the generator's product description.",
+          "why": "It is one more copy, and the model may still write another number.",
+          "instead": "Keep facts in the PIM and insert them."
+        },
+        {
+          "trap": "Calling the image API from a program without an approval path.",
+          "why": "It can draw a thousand kitchens that no one has seen.",
+          "instead": "Route every output through the same Workfront decision."
+        }
+      ],
+      "flows": [
+        {
+          "name": "One variant, from brief to activation",
+          "note": "Facts go in before approval and are read again before sending.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Requester",
+                "label": "Marketers & Country Managers"
+              },
+              {
+                "id": "GenStudio",
+                "label": "GenStudio for Performance Marketing"
+              },
+              {
+                "id": "Facts",
+                "label": "Fact Insertion & Check"
+              },
+              {
+                "id": "PIM",
+                "label": "Product Information System"
+              },
+              {
+                "id": "Workfront",
+                "label": "Workfront"
+              },
+              {
+                "id": "Ledger",
+                "label": "Usage Ledger"
+              },
+              {
+                "id": "AdPlat",
+                "label": "Advertising Platforms"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Requester",
+                "to": "GenStudio",
+                "arrow": "->>",
+                "label": "brief and product BR-200"
+              },
+              {
+                "from": "GenStudio",
+                "to": "Facts",
+                "arrow": "->>",
+                "label": "text with [power], no other figures"
+              },
+              {
+                "type": "alt",
+                "label": "stray figure found",
+                "messages": [
+                  {
+                    "from": "Facts",
+                    "to": "GenStudio",
+                    "arrow": "-->>",
+                    "label": "reject, generate again"
+                  }
+                ],
+                "else": {
+                  "label": "clean",
+                  "messages": [
+                    {
+                      "from": "Facts",
+                      "to": "PIM",
+                      "arrow": "->>",
+                      "label": "read power"
+                    },
+                    {
+                      "from": "PIM",
+                      "to": "Facts",
+                      "arrow": "-->>",
+                      "label": "900 W"
+                    },
+                    {
+                      "from": "Facts",
+                      "to": "Ledger",
+                      "arrow": "->>",
+                      "label": "value, source, date"
+                    },
+                    {
+                      "from": "Facts",
+                      "to": "Workfront",
+                      "arrow": "->>",
+                      "label": "finished variant beside sources"
+                    },
+                    {
+                      "from": "Workfront",
+                      "to": "GenStudio",
+                      "arrow": "-->>",
+                      "label": "three approvals"
+                    }
+                  ]
+                }
+              },
+              {
+                "from": "GenStudio",
+                "to": "Facts",
+                "arrow": "->>",
+                "label": "about to activate, still true?"
+              },
+              {
+                "from": "Facts",
+                "to": "PIM",
+                "arrow": "->>",
+                "label": "read again"
+              },
+              {
+                "from": "PIM",
+                "to": "Facts",
+                "arrow": "-->>",
+                "label": "unchanged"
+              },
+              {
+                "from": "GenStudio",
+                "to": "AdPlat",
+                "arrow": "->>",
+                "label": "activate, arrives switched off"
+              }
+            ]
+          },
+          "highlight": [
+            "Facts",
+            "PIM"
+          ]
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A new law requires visible labels on realistic generated pictures in advertising",
+          "detection": "Legal monitoring; Article 50 of the EU AI Act applies since August 2026",
+          "attractor": "How a picture was made becomes something the public has a right to see, and regulators can test it from outside.",
+          "business": "Keep using generated content without misleading anyone.",
+          "residue": "Origin is stored with each asset, the label decision is a line on the approval template, and the file is checked as customers receive it, since embedded marks may be lost in delivery.",
+          "components": [
+            "GenStudio",
+            "Firefly",
+            "Workfront",
+            "Ledger",
+            "Meta"
+          ],
+          "group": "Regulation"
+        }
+      ],
+      "recap": {
+        "before": "Variants made by hand.",
+        "after": "Many variants, no invented figures, every one approved.",
+        "newRisk": "A figure that was true on Monday changes on Thursday."
+      },
+      "view": {
+        "nodes": [
+          "Requester",
+          "GenStudio",
+          "Firefly",
+          "Hub",
+          "Facts",
+          "PIM",
+          "Commerce",
+          "Ledger",
+          "Workfront",
+          "Approver"
+        ],
+        "links": [
+          "req-wf",
+          "wf-app",
+          "app-wf",
+          "hub-ledger",
+          "req-gen",
+          "gen-firefly",
+          "hub-gen",
+          "gen-facts",
+          "facts-pim",
+          "facts-com",
+          "facts-wf",
+          "facts-ledger"
+        ],
+        "caption": "The model writes around gaps; the fact service fills them, records sources, and sends the finished variant for approval.",
+        "highlight": [
+          "Facts"
+        ]
+      },
+      "probeLinks": [
+        "genstudio-approve",
+        "genstudio-credentials",
+        "genstudio-extensions",
+        "eu-ai-act-50"
+      ]
+    },
+    {
+      "id": "recall",
+      "title": "7. Recall What Is Already Out",
+      "description": [
+        "The PIM corrects the power rating. The library is not affected, but adverts that received the old value are running on three platforms. An activated advert stays as it was sent.",
+        "Because each variant recorded its product, values, source, place and date, one query finds every advert that used the old figure. A handler opens one task for each platform, and the owner pauses or replaces it.",
+        "The same ledger covers files given to printers and agencies. Recall there is a list of people to call, which is why the list should stay short.",
+        "Measure it. Pick one licensed picture and one product fact each quarter and time how long it takes to remove or correct them everywhere. Where nobody can answer 'who could take it down tonight?', you have found the next five weeks."
+      ],
+      "view": {
+        "nodes": [
+          "PIM",
+          "Action",
+          "Ledger",
+          "AdPlat",
+          "Tasks",
+          "Offline",
+          "Hub"
+        ],
+        "links": [
+          "hub-off",
+          "hub-ledger",
+          "action-tasks",
+          "ledger-ad",
+          "pim-action",
+          "action-ledger"
+        ],
+        "caption": "A changed fact is looked up in the ledger, which names every place that received it; tasks go to people who can act there.",
+        "highlight": [
+          "Ledger"
+        ]
+      },
+      "decisionPrompt": "The wattage was wrong in the PIM itself. How many live adverts carry it, and who switches them off?",
+      "whyNow": [
+        "Insertion made facts right on the day of sending; products change afterwards."
+      ],
+      "concepts": [
+        {
+          "term": "Lineage of claims",
+          "definition": "A record linking each published statement to the source value it used.",
+          "whyItMatters": "It turns a correction into a query.",
+          "example": "SELECT place FROM usage WHERE fact = 'power' AND value = '1200'."
+        },
+        {
+          "term": "Recall time",
+          "definition": "How long until a wrong item is gone from every place.",
+          "whyItMatters": "It is the honest measure of a content platform.",
+          "example": "Sites: one night. Loose copies: five weeks."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Automatic pause vs. human decision",
+          "description": "Pausing by machine is fast and can stop a campaign over a rounding change.",
+          "chosen": "Automatic for safety and price, a task for everything else."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Trusting platform reports as your own sales.",
+          "why": "The platform counts what it attributes to itself.",
+          "instead": "Compare with orders, and export results before the platform's retention ends."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Product safety recall",
+          "expectedBehavior": "All adverts and pictures of the model stop the same day.",
+          "mitigation": "Query by product across ledger and library, withdraw approval, pause by platform, call offline recipients."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A competitor complains to the advertising authority about 'our quietest blender yet'",
+          "detection": "A letter that asks for evidence within days",
+          "attractor": "A claim made of words becomes a statement the company must prove, for every version and language in which it ran.",
+          "business": "Produce evidence, or withdraw the claim everywhere.",
+          "residue": "Word claims are approved as claims by a named person, stored in the ledger beside figures, and can be found across variants.",
+          "components": [
+            "Ledger",
+            "AdPlat",
+            "Workfront",
+            "Approver",
+            "Facts"
+          ],
+          "group": "Competitors"
+        }
+      ],
+      "recap": {
+        "before": "Published items out of sight.",
+        "after": "Every claim and file can be traced to where it went.",
+        "newRisk": "An assistant now offers to do all of this by itself."
+      },
+      "probeLinks": [
+        "genstudio-approve"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/07-recall.jpg"
+    },
+    {
+      "id": "agents",
+      "title": "8. Agents May Draft, People Approve",
+      "description": [
+        "Assistants can now connect to these products. Through Coworker's shared entry they read. Through a single product's MCP server they can change things, as far as the account's rights allow. On screen the two look alike, so ask which address a colleague connected.",
+        "Draw the line by reversibility. An agent may search, summarize, draft variants and fill in metadata proposals. Publishing, approving, setting rights and sending remain with people, because those cannot be undone before someone outside notices.",
+        "A plan mode in which the user confirms the agent's plan is useful and is not an approval: the person who asked is the person who says yes. Separation of duties has to come from the one system where approval counts.",
+        "Give agents their own accounts with the smallest rights, and log approved actions where the agent cannot write."
+      ],
+      "view": {
+        "nodes": [
+          "Agent",
+          "Workfront",
+          "GenStudio",
+          "Approver",
+          "Requester",
+          "Facts",
+          "Morning",
+          "Tasks"
+        ],
+        "links": [
+          "req-wf",
+          "wf-app",
+          "app-wf",
+          "req-gen",
+          "gen-facts",
+          "facts-wf",
+          "morn-wf",
+          "agent-wf",
+          "agent-gen",
+          {
+            "from": "Morning",
+            "to": "Tasks",
+            "label": "actions without approval"
+          }
+        ],
+        "caption": "Agents reach drafting functions; the decision still passes through named approvers in Workfront.",
+        "highlight": [
+          "Agent",
+          "Approver"
+        ]
+      },
+      "decisionPrompt": "An agent with an administrator's account marks a poster approved. Which control should have stopped it?",
+      "whyNow": [
+        "Automation exists end to end, so the last human decision needs deliberate protection."
+      ],
+      "concepts": [
+        {
+          "term": "Reversibility line",
+          "definition": "Let software act alone only where a mistake can be undone before customers see it.",
+          "whyItMatters": "It sorts actions better than 'simple' or 'complex'.",
+          "example": "Draft: alone. Publish: approved. Delete the record: never."
+        },
+        {
+          "term": "Separation of duties",
+          "definition": "The one who asks is not the one who approves.",
+          "whyItMatters": "Self-confirmed plans do not provide it.",
+          "example": "No one signs their own expense claim."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Agent autonomy vs. accountability",
+          "description": "More autonomy saves minutes and removes the person who answers for the result.",
+          "chosen": "Autonomy up to the draft; a named approver afterwards."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Connecting an agent under an administrator's account.",
+          "why": "Everyone who chats may then act with those rights.",
+          "instead": "Use per-user sign-in or a minimal service account, and mark each tool that changes something."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "Approvers become the throughput limit of the whole chain.",
+          "mitigation": "Judge identical text once for all formats, rely on inserted facts, and generate fewer variants."
+        },
+        {
+          "issue": "Automations tied to Workfront Proof block a move to the newer review tool.",
+          "mitigation": "List everything that depends on Proof, with an owner and an estimate, before adding more."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "Agencies start delivering hundreds of AI-made variants per campaign instead of five finished designs",
+          "detection": "Items per request, and approval queue age",
+          "attractor": "Supply of content becomes effectively unlimited, and attention becomes the scarce good.",
+          "business": "Publish only what someone can answer for.",
+          "residue": "Already survived. Approval minutes are the planning unit, inserted facts shorten checks, and nothing reaches a channel without a versioned yes.",
+          "components": [
+            "Workfront",
+            "Approver",
+            "GenStudio",
+            "Facts"
+          ],
+          "group": "Market",
+          "survived": true
+        }
+      ],
+      "recap": {
+        "before": "People and automations.",
+        "after": "Agents widen drafting and never the right to say yes.",
+        "newRisk": "Every new tool raises the same question: can it make a yes?"
+      },
+      "probeLinks": [
+        "coworker-overview"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/08-agents.jpg"
+    }
+  ],
+  "finalDesign": {
+    "title": "Final Design",
+    "description": "Work and approvals live in Workfront. Files and their rights live in AEM Assets, which delivers by address and hands out recorded copies. Events carry decisions through an idempotent handler that opens a task whenever it would have to guess. GenStudio writes around facts that a company-built service inserts, and a ledger makes every claim and copy recallable. Agents draft; named people approve.",
+    "view": {
+      "nodes": [
+        "Requester",
+        "Designer",
+        "Approver",
+        "Workfront",
+        "DAM",
+        "Meta",
+        "Processing",
+        "DM",
+        "Hub",
+        "Channels",
+        "Offline",
+        "PIM",
+        "Commerce",
+        "GenStudio",
+        "Firefly",
+        "Facts",
+        "Events",
+        "Action",
+        "State",
+        "Ledger",
+        "AdPlat",
+        "Morning",
+        "Tasks",
+        "Agent"
+      ],
+      "links": [
+        "req-wf",
+        "des-wf",
+        "wf-app",
+        "app-wf",
+        "des-dam",
+        "dam-proc",
+        "proc-dam",
+        "proc-meta",
+        "des-meta",
+        "app-meta",
+        "dam-dm",
+        "meta-dm",
+        "dam-hub",
+        "meta-hub",
+        "dm-ch",
+        "hub-off",
+        "hub-ledger",
+        "wf-events",
+        "dam-events",
+        "com-events",
+        "events-action",
+        "action-state",
+        "action-meta",
+        "action-wf",
+        "action-tasks",
+        "req-gen",
+        "gen-firefly",
+        "hub-gen",
+        "gen-facts",
+        "facts-pim",
+        "facts-com",
+        "facts-wf",
+        "facts-ledger",
+        "gen-ad",
+        "ledger-ad",
+        "pim-action",
+        "action-ledger",
+        "morn-wf",
+        "morn-meta",
+        "morn-com",
+        "morn-tasks",
+        "agent-wf",
+        "agent-gen"
+      ],
+      "caption": "Four lanes: work and approval, library and delivery, generation with inserted facts, and hand-offs with an independent check.",
+      "groups": [
+        "work",
+        "library",
+        "gen",
+        "auto"
+      ]
+    },
+    "aiVisual": "assets/generated/ai-visuals/final-design.jpg"
+  },
+  "satisfies": {
+    "functional": [
+      {
+        "requirement": "Requests with named approvers",
+        "how": "Workfront templates, one stage per decision.",
+        "steps": [
+          "approve"
+        ]
+      },
+      {
+        "requirement": "Approval on an exact version",
+        "how": "One system of decision; other statuses are copies.",
+        "steps": [
+          "approve",
+          "handoff"
+        ]
+      },
+      {
+        "requirement": "Rights stored, unknowns refused",
+        "how": "Five fields and two explicit questions checked at approval.",
+        "steps": [
+          "library"
+        ]
+      },
+      {
+        "requirement": "Deliver online and offline",
+        "how": "Addresses for channels; recorded files for print.",
+        "steps": [
+          "deliver"
+        ]
+      },
+      {
+        "requirement": "Generated adverts with true facts",
+        "how": "Named gaps filled from PIM and shop, read again before activation.",
+        "steps": [
+          "generate"
+        ]
+      },
+      {
+        "requirement": "Find and withdraw every use",
+        "how": "Usage ledger and fact lineage.",
+        "steps": [
+          "recall"
+        ]
+      }
+    ],
+    "nonFunctional": [
+      {
+        "requirement": "Nothing unapproved or expired by address",
+        "how": "The delivery service checks status and end date.",
+        "steps": [
+          "library",
+          "deliver"
+        ]
+      },
+      {
+        "requirement": "Known correction time",
+        "how": "Ten-minute cache, daily expiry job, rehearsed unpublish.",
+        "steps": [
+          "deliver",
+          "recall"
+        ]
+      },
+      {
+        "requirement": "Durable approval history",
+        "how": "Workfront holds the decision, not the generating tool.",
+        "steps": [
+          "approve",
+          "generate"
+        ]
+      },
+      {
+        "requirement": "Repeats and losses are harmless",
+        "how": "Stable event ids, read-the-owner, morning comparison.",
+        "steps": [
+          "handoff"
+        ]
+      },
+      {
+        "requirement": "Plan from approver minutes",
+        "how": "Variant count is set by review capacity.",
+        "steps": [
+          "generate",
+          "agents"
+        ]
+      },
+      {
+        "requirement": "Software never approves",
+        "how": "Agents draft with minimal rights; separation of duties.",
+        "steps": [
+          "agents",
+          "approve"
+        ]
+      }
+    ]
+  },
+  "technologyChoices": [
+    {
+      "concern": "Work management and approvals (this design: Adobe Workfront)",
+      "steps": [
+        "approve",
+        "handoff"
+      ],
+      "selfHosted": [
+        {
+          "name": "OpenProject",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Camunda",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Temporal",
+          "icon": "assets/tech-icons/temporal.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Step Functions",
+            "icon": "assets/tech-icons/Arch_AWS-Step-Functions_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Workflows",
+            "icon": "assets/tech-icons/IntegrationServices-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Power Automate",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Logic Apps",
+            "icon": "assets/tech-icons/10363-icon-service-Logic-Apps-Custom-Connector.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Marketing teams need visual proofing, versions and deadlines in one place, which generic workflow engines lack.",
+        "If most approvers cannot reach Workfront, another system may be the better record. Choose one."
+      ],
+      "makesIrrelevant": "A managed review tool removes proof rendering and reminder logic."
+    },
+    {
+      "concern": "Asset library and delivery (this design: AEM Assets + Dynamic Media)",
+      "steps": [
+        "library",
+        "deliver"
+      ],
+      "selfHosted": [
+        {
+          "name": "ResourceSpace",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "MinIO",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "imgproxy",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "S3",
+            "icon": "assets/tech-icons/Arch_Amazon-Simple-Storage-Service_64.png"
+          },
+          {
+            "name": "CloudFront",
+            "icon": "assets/tech-icons/Arch_Amazon-CloudFront_64.png"
+          },
+          {
+            "name": "Rekognition",
+            "icon": "assets/tech-icons/Arch_Amazon-Rekognition_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Cloud Storage",
+            "icon": "assets/tech-icons/Storage-512-color.png"
+          },
+          {
+            "name": "Cloud CDN",
+            "icon": "assets/tech-icons/Networking-512-color.png"
+          },
+          {
+            "name": "Vision AI",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Blob Storage",
+            "icon": "assets/tech-icons/10781-icon-service-Blob-Page.svg"
+          },
+          {
+            "name": "Azure Front Door",
+            "icon": "assets/tech-icons/10073-icon-service-Front-Door-and-CDN-Profiles.svg"
+          },
+          {
+            "name": "Azure AI Vision",
+            "icon": "assets/tech-icons/00792-icon-service-Computer-Vision.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Object storage with an image proxy copes with the volume. Rights rules, portal and editor integrations are what a DAM adds.",
+        "Older on-premises AEM libraries lack Content Hub and delivery by address."
+      ],
+      "makesIrrelevant": "Dynamic Media with OpenAPI makes per-channel rendition pipelines unnecessary."
+    },
+    {
+      "concern": "Generation (this design: GenStudio + Firefly)",
+      "steps": [
+        "generate",
+        "agents"
+      ],
+      "selfHosted": [
+        {
+          "name": "Stable Diffusion",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "vLLM",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "ComfyUI",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Amazon Bedrock",
+            "icon": "assets/tech-icons/Arch_Amazon-Bedrock_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Vertex AI",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure OpenAI",
+            "icon": "assets/tech-icons/03438-icon-service-Azure-OpenAI.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "GenStudio bundles brand guidelines, approval gate and activation. A raw model gives control and none of these.",
+        "Ask the vendor which features its indemnity covers and whether later edits void it."
+      ],
+      "makesIrrelevant": "Brand scoring reduces style review. It replaces neither the fact service nor an approver."
+    },
+    {
+      "concern": "Event hand-offs (this design: I/O Events + App Builder)",
+      "steps": [
+        "handoff",
+        "recall"
+      ],
+      "selfHosted": [
+        {
+          "name": "Apache Kafka",
+          "icon": "assets/tech-icons/kafka.png"
+        },
+        {
+          "name": "Knative",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Redis",
+          "icon": "assets/tech-icons/redis.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "EventBridge",
+            "icon": "assets/tech-icons/Arch_Amazon-EventBridge_64.png"
+          },
+          {
+            "name": "AWS Lambda",
+            "icon": "assets/tech-icons/Arch_AWS-Lambda_64.png"
+          },
+          {
+            "name": "DynamoDB",
+            "icon": "assets/tech-icons/Arch_Amazon-DynamoDB_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Pub/Sub",
+            "icon": "assets/tech-icons/IntegrationServices-512-color.png"
+          },
+          {
+            "name": "Cloud Functions",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          },
+          {
+            "name": "Firestore",
+            "icon": "assets/tech-icons/Databases-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Event Grid",
+            "icon": "assets/tech-icons/10221-icon-service-Event-Grid-Subscriptions.svg"
+          },
+          {
+            "name": "Azure Functions",
+            "icon": "assets/tech-icons/10029-icon-service-Function-Apps.svg"
+          },
+          {
+            "name": "Cosmos DB",
+            "icon": "assets/tech-icons/10121-icon-service-Azure-Cosmos-DB.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "App Builder is closest to the events and sign-in. Adobe can also deliver events to Amazon EventBridge if your team already runs AWS.",
+        "Whichever you pick, keep the morning comparison outside it."
+      ],
+      "makesIrrelevant": "A managed event service removes retry and journal code, but not idempotency."
+    },
+    {
+      "concern": "Usage ledger and fact lineage",
+      "steps": [
+        "generate",
+        "recall"
+      ],
+      "selfHosted": [
+        {
+          "name": "PostgreSQL",
+          "icon": "assets/tech-icons/postgresql.png"
+        },
+        {
+          "name": "OpenLineage",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Aurora PostgreSQL",
+            "icon": "assets/tech-icons/Arch_Amazon-Aurora_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Cloud SQL",
+            "icon": "assets/tech-icons/Databases-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Database for PostgreSQL",
+            "icon": "assets/tech-icons/02827-icon-service-Azure-Database-PostgreSQL-Server-Group.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "A few thousand rows a month need a relational table with good keys, not a graph platform."
+      ],
+      "makesIrrelevant": "Nothing in the products joins an advert to the product value it used, so this stays yours."
+    }
+  ],
+  "interviewScript": [
+    {
+      "phase": "Scope",
+      "time": "0-5 min",
+      "say": [
+        "Ask how many items a month, who may approve, and which channels cannot fetch by address.",
+        "Name the two records that matter: approval and rights."
+      ]
+    },
+    {
+      "phase": "Baseline and approval",
+      "time": "5-13 min",
+      "say": [
+        "Tell the 400-posters story.",
+        "Choose one system of decision and demote the other buttons to copies."
+      ]
+    },
+    {
+      "phase": "Library and delivery",
+      "time": "13-24 min",
+      "say": [
+        "Show that empty rights fields fail open.",
+        "Compare one night with five weeks to argue for addresses."
+      ]
+    },
+    {
+      "phase": "Hand-offs and generation",
+      "time": "24-38 min",
+      "say": [
+        "Event as hint, stable id, one match or a task.",
+        "Write around facts, insert, approve, read again.",
+        "Compute 12 hours of review against 15 minutes of generation."
+      ]
+    },
+    {
+      "phase": "Recall and agents",
+      "time": "38-45 min",
+      "say": [
+        "Query the ledger for a wrong value.",
+        "Draw the reversibility line for agents."
+      ]
+    }
+  ],
+  "levelVariants": [
+    {
+      "level": "Mid-level",
+      "expectations": [
+        "Separates workflow, asset store and delivery.",
+        "Ties approval to a version.",
+        "Knows that events may repeat."
+      ]
+    },
+    {
+      "level": "Senior",
+      "expectations": [
+        "Distinguishes unknown from none, and finds fail-open controls.",
+        "Designs idempotent hand-offs plus an independent comparison.",
+        "Keeps facts out of the model."
+      ]
+    },
+    {
+      "level": "Staff / Architect",
+      "expectations": [
+        "Plans volume from approval capacity and recall time.",
+        "Assigns decision, action and evidence to different systems on purpose.",
+        "Sets agent limits by reversibility and separation of duties."
+      ]
+    }
+  ],
+  "followUps": [
+    "How would you migrate 200,000 existing assets whose rights are unknown?",
+    "An acquired brand has its own library and sign-in organization. What do you merge first?",
+    "How would you support video, where files are large and rights differ by country?",
+    "A generated picture resembles a competitor's product. Who finds out, and how is it withdrawn?",
+    "Which steps could a five-person marketing team skip safely?"
+  ],
+  "toProbeFurther": {
+    "links": [
+      {
+        "id": "wf-events",
+        "group": "Work and approval",
+        "groupDescription": "Where the decision is made and recorded.",
+        "title": "Workfront event subscriptions",
+        "url": "https://experienceleague.adobe.com/en/docs/workfront/using/adobe-workfront-api/event-subscriptions/event-subs-api",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "How other systems learn that something changed."
+      },
+      {
+        "id": "wf-document-approvals",
+        "group": "Work and approval",
+        "groupDescription": "Where the decision is made and recorded.",
+        "title": "Document approvals overview",
+        "url": "https://experienceleague.adobe.com/en/docs/workfront/using/review-and-approve-work/document-approvals-overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Stages, paths, and reviewer versus approver."
+      },
+      {
+        "id": "wf-fusion-modules",
+        "group": "Work and approval",
+        "groupDescription": "Where the decision is made and recorded.",
+        "title": "Workfront modules in Fusion",
+        "url": "https://experienceleague.adobe.com/en/docs/workfront-fusion/using/references/apps-and-their-modules/adobe-connectors/workfront-modules",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "The no-code alternative for hand-offs."
+      },
+      {
+        "id": "aem-assets-drm",
+        "group": "Library and delivery",
+        "groupDescription": "Rights metadata and delivery by address.",
+        "title": "Digital rights management for assets",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/assets/manage/drm",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Licence properties and the daily expiry job."
+      },
+      {
+        "id": "aem-dm-openapi",
+        "group": "Library and delivery",
+        "groupDescription": "Rights metadata and delivery by address.",
+        "title": "Dynamic Media with OpenAPI",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/assets/dynamicmedia/dynamic-media-open-apis/dynamic-media-open-apis-overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Delivers only approved, current assets by address."
+      },
+      {
+        "id": "aem-asset-microservices",
+        "group": "Library and delivery",
+        "groupDescription": "Rights metadata and delivery by address.",
+        "title": "Asset microservices",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/assets/asset-microservices-overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "How uploads are processed."
+      },
+      {
+        "id": "aem-assets-pim",
+        "group": "Library and delivery",
+        "groupDescription": "Rights metadata and delivery by address.",
+        "title": "Assets events and PIM integration example",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-manager-learn/cloud-service/aem-eventing/examples/assets-pim-integration",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "An event-driven metadata example to adapt."
+      },
+      {
+        "id": "io-webhooks",
+        "group": "Events and extensions",
+        "groupDescription": "Reliable hand-offs outside the products.",
+        "title": "I/O Events webhooks guide",
+        "url": "https://developer.adobe.com/events/docs/guides/",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Challenge, signatures and retries."
+      },
+      {
+        "id": "io-journaling",
+        "group": "Events and extensions",
+        "groupDescription": "Reliable hand-offs outside the products.",
+        "title": "I/O Events journaling",
+        "url": "https://developer.adobe.com/events/docs/guides/journaling-intro",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "The seven-day journal for replay."
+      },
+      {
+        "id": "app-builder-state",
+        "group": "Events and extensions",
+        "groupDescription": "Reliable hand-offs outside the products.",
+        "title": "App Builder State",
+        "url": "https://developer.adobe.com/app-builder/docs/guides/app_builder_guides/storage/application-state",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Time to live and regions."
+      },
+      {
+        "id": "app-builder-limits",
+        "group": "Events and extensions",
+        "groupDescription": "Reliable hand-offs outside the products.",
+        "title": "App Builder system settings",
+        "url": "https://developer.adobe.com/app-builder/docs/guides/runtime_guides/system-settings",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Timeouts and concurrency to check before designing."
+      },
+      {
+        "id": "genstudio-approve",
+        "group": "Generation and agents",
+        "groupDescription": "Generated content, its checks and its limits.",
+        "title": "GenStudio reviews and approvals",
+        "url": "https://experienceleague.adobe.com/en/docs/genstudio-for-performance-marketing/user-guide/approve/overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "What the approval gate keeps and forgets."
+      },
+      {
+        "id": "genstudio-credentials",
+        "group": "Generation and agents",
+        "groupDescription": "Generated content, its checks and its limits.",
+        "title": "Content Credentials in GenStudio",
+        "url": "https://experienceleague.adobe.com/en/docs/genstudio-for-performance-marketing/user-guide/content/content-credentials",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Provenance marks and brand signatures."
+      },
+      {
+        "id": "genstudio-extensions",
+        "group": "Generation and agents",
+        "groupDescription": "Generated content, its checks and its limits.",
+        "title": "GenStudio extensions guide",
+        "url": "https://experienceleague.adobe.com/en/docs/genstudio-for-performance-marketing/ext-guide/home",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Where a fact service might connect."
+      },
+      {
+        "id": "eu-ai-act-50",
+        "group": "Generation and agents",
+        "groupDescription": "Generated content, its checks and its limits.",
+        "title": "Transparency obligations under Article 50",
+        "url": "https://digital-strategy.ec.europa.eu/en/faqs/transparency-obligations-under-article-50-ai-act",
+        "source": "European Commission",
+        "type": "Docs",
+        "why": "When generated content needs a visible label."
+      },
+      {
+        "id": "coworker-overview",
+        "group": "Generation and agents",
+        "groupDescription": "Generated content, its checks and its limits.",
+        "title": "Coworker overview",
+        "url": "https://experienceleague.adobe.com/en/docs/coworker/content/home",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Adobe's agent product and its parts."
+      }
+    ]
+  },
+  "highLevelArchitecture": {
+    "nodes": [
+      {
+        "id": "Requester",
+        "label": "Marketers & Country Managers",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Ask for content and use the result."
+      },
+      {
+        "id": "Designer",
+        "label": "Designers & Agencies",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Make pictures, films and layouts."
+      },
+      {
+        "id": "Approver",
+        "label": "Named Approvers",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Brand, product and legal. A person, never a department or a program."
+      },
+      {
+        "id": "Workfront",
+        "label": "Workfront",
+        "type": "orchestrator",
+        "category": "compute",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Requests, projects, reviews. The one place where an approval counts."
+      },
+      {
+        "id": "DAM",
+        "label": "Asset Originals (AEM Assets)",
+        "type": "object-storage",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Original files and renditions in the library."
+      },
+      {
+        "id": "Meta",
+        "label": "Asset Metadata Repository",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Product shown, basis of use, end date, licence text and the copied approval status."
+      },
+      {
+        "id": "Processing",
+        "label": "Asset Microservices",
+        "type": "worker",
+        "category": "async",
+        "traits": [],
+        "description": "Make renditions and extract metadata after upload."
+      },
+      {
+        "id": "DM",
+        "label": "Dynamic Media (OpenAPI)",
+        "type": "edge",
+        "category": "traffic",
+        "traits": [
+          "derived"
+        ],
+        "description": "Delivers the latest approved version by address, from a CDN."
+      },
+      {
+        "id": "Hub",
+        "label": "Content Hub",
+        "type": "gateway",
+        "category": "traffic",
+        "traits": [],
+        "description": "Portal in which colleagues and partners find and download approved assets."
+      },
+      {
+        "id": "Channels",
+        "label": "Sites, Shop, Email & App",
+        "type": "client",
+        "category": "boundary",
+        "traits": [],
+        "description": "Channels that can fetch a picture by its address."
+      },
+      {
+        "id": "Offline",
+        "label": "Print, Trade Fairs & Agencies",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "Channels that need a file, which then leaves your control."
+      },
+      {
+        "id": "PIM",
+        "label": "Product Information System",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Owns power rating, dimensions and energy class."
+      },
+      {
+        "id": "Commerce",
+        "label": "Web Shop (Adobe Commerce)",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Owns prices and emits product events."
+      },
+      {
+        "id": "GenStudio",
+        "label": "GenStudio for Performance Marketing",
+        "type": "service",
+        "category": "compute",
+        "traits": [],
+        "description": "Generates advert variants, scores them against brand guidelines and activates them."
+      },
+      {
+        "id": "Firefly",
+        "label": "Firefly Image Model",
+        "type": "model",
+        "category": "compute",
+        "traits": [],
+        "description": "Generates pictures on request, with no approver of its own."
+      },
+      {
+        "id": "Facts",
+        "label": "Fact Insertion & Check",
+        "type": "service",
+        "category": "compute",
+        "traits": [],
+        "description": "Company-built: fills named gaps from the owning system and rejects stray figures."
+      },
+      {
+        "id": "Events",
+        "label": "Adobe I/O Events",
+        "type": "stream",
+        "category": "async",
+        "traits": [],
+        "description": "At-least-once notices, without guaranteed order, with a 7-day journal."
+      },
+      {
+        "id": "Action",
+        "label": "App Builder Actions",
+        "type": "worker",
+        "category": "async",
+        "traits": [
+          "stateless"
+        ],
+        "description": "Small handlers that react to events and carry decisions between systems."
+      },
+      {
+        "id": "Fusion",
+        "label": "Workfront Fusion Scenario",
+        "type": "worker",
+        "category": "async",
+        "traits": [
+          "stateless"
+        ],
+        "description": "No-code alternative to the App Builder handler: watches Workfront and updates the library."
+      },
+      {
+        "id": "State",
+        "label": "App State",
+        "type": "cache",
+        "category": "state",
+        "traits": [],
+        "description": "Key-value memory with a time to live, used to recognize repeated events."
+      },
+      {
+        "id": "Ledger",
+        "label": "Usage Ledger",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Where each asset or advert went, with which facts, until when."
+      },
+      {
+        "id": "AdPlat",
+        "label": "Advertising Platforms",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Run activated adverts and report clicks and spend."
+      },
+      {
+        "id": "Morning",
+        "label": "Morning Comparison",
+        "type": "worker",
+        "category": "ops",
+        "traits": [],
+        "description": "Compares systems directly: what should exist against what does."
+      },
+      {
+        "id": "Tasks",
+        "label": "Exception Tasks",
+        "type": "queue",
+        "category": "async",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Work a machine refused to guess about, each assigned to a person."
+      },
+      {
+        "id": "Agent",
+        "label": "AI Assistants & Agents",
+        "type": "client",
+        "category": "boundary",
+        "traits": [],
+        "description": "Assistants connected through Coworker or a product's MCP server."
+      }
+    ],
+    "links": [
+      {
+        "id": "req-wf",
+        "from": "Requester",
+        "to": "Workfront",
+        "label": "request"
+      },
+      {
+        "id": "des-wf",
+        "from": "Designer",
+        "to": "Workfront",
+        "label": "submit version"
+      },
+      {
+        "id": "wf-app",
+        "from": "Workfront",
+        "to": "Approver",
+        "label": "ask for decision"
+      },
+      {
+        "id": "app-wf",
+        "from": "Approver",
+        "to": "Workfront",
+        "label": "approve version 4"
+      },
+      {
+        "id": "des-dam",
+        "from": "Designer",
+        "to": "DAM",
+        "label": "upload original"
+      },
+      {
+        "id": "dam-proc",
+        "from": "DAM",
+        "to": "Processing",
+        "label": "new file"
+      },
+      {
+        "id": "proc-dam",
+        "from": "Processing",
+        "to": "DAM",
+        "label": "renditions"
+      },
+      {
+        "id": "proc-meta",
+        "from": "Processing",
+        "to": "Meta",
+        "label": "technical metadata"
+      },
+      {
+        "id": "des-meta",
+        "from": "Designer",
+        "to": "Meta",
+        "label": "product, basis of use"
+      },
+      {
+        "id": "app-meta",
+        "from": "Approver",
+        "to": "Meta",
+        "label": "end date, licence"
+      },
+      {
+        "id": "dam-dm",
+        "from": "DAM",
+        "to": "DM",
+        "label": "approved, unexpired file"
+      },
+      {
+        "id": "meta-dm",
+        "from": "Meta",
+        "to": "DM",
+        "label": "status and end date"
+      },
+      {
+        "id": "dam-hub",
+        "from": "DAM",
+        "to": "Hub",
+        "label": "approved files"
+      },
+      {
+        "id": "meta-hub",
+        "from": "Meta",
+        "to": "Hub",
+        "label": "status"
+      },
+      {
+        "id": "dm-ch",
+        "from": "DM",
+        "to": "Channels",
+        "label": "picture by address"
+      },
+      {
+        "id": "hub-off",
+        "from": "Hub",
+        "to": "Offline",
+        "label": "downloaded file"
+      },
+      {
+        "id": "hub-ledger",
+        "from": "Hub",
+        "to": "Ledger",
+        "label": "who, why, until when"
+      },
+      {
+        "id": "wf-events",
+        "from": "Workfront",
+        "to": "Events",
+        "label": "approval event"
+      },
+      {
+        "id": "dam-events",
+        "from": "DAM",
+        "to": "Events",
+        "label": "asset event"
+      },
+      {
+        "id": "com-events",
+        "from": "Commerce",
+        "to": "Events",
+        "label": "product created"
+      },
+      {
+        "id": "events-action",
+        "from": "Events",
+        "to": "Action",
+        "label": "signed notice"
+      },
+      {
+        "id": "action-state",
+        "from": "Action",
+        "to": "State",
+        "label": "seen this event?"
+      },
+      {
+        "id": "action-meta",
+        "from": "Action",
+        "to": "Meta",
+        "label": "set status"
+      },
+      {
+        "id": "action-wf",
+        "from": "Action",
+        "to": "Workfront",
+        "label": "read or create work"
+      },
+      {
+        "id": "action-tasks",
+        "from": "Action",
+        "to": "Tasks",
+        "label": "no unique match"
+      },
+      {
+        "id": "req-gen",
+        "from": "Requester",
+        "to": "GenStudio",
+        "label": "campaign brief"
+      },
+      {
+        "id": "gen-firefly",
+        "from": "GenStudio",
+        "to": "Firefly",
+        "label": "generate picture"
+      },
+      {
+        "id": "hub-gen",
+        "from": "Hub",
+        "to": "GenStudio",
+        "label": "approved pictures"
+      },
+      {
+        "id": "gen-facts",
+        "from": "GenStudio",
+        "to": "Facts",
+        "label": "text with named gaps"
+      },
+      {
+        "id": "facts-pim",
+        "from": "Facts",
+        "to": "PIM",
+        "label": "read power rating"
+      },
+      {
+        "id": "facts-com",
+        "from": "Facts",
+        "to": "Commerce",
+        "label": "read price"
+      },
+      {
+        "id": "facts-wf",
+        "from": "Facts",
+        "to": "Workfront",
+        "label": "finished variant + sources"
+      },
+      {
+        "id": "facts-ledger",
+        "from": "Facts",
+        "to": "Ledger",
+        "label": "values, source, date"
+      },
+      {
+        "id": "gen-ad",
+        "from": "GenStudio",
+        "to": "AdPlat",
+        "label": "activate, switched off"
+      },
+      {
+        "id": "ledger-ad",
+        "from": "Ledger",
+        "to": "AdPlat",
+        "label": "find affected adverts"
+      },
+      {
+        "id": "pim-action",
+        "from": "PIM",
+        "to": "Action",
+        "label": "value changed"
+      },
+      {
+        "id": "action-ledger",
+        "from": "Action",
+        "to": "Ledger",
+        "label": "who used this?"
+      },
+      {
+        "id": "morn-wf",
+        "from": "Morning",
+        "to": "Workfront",
+        "label": "approved versions"
+      },
+      {
+        "id": "morn-meta",
+        "from": "Morning",
+        "to": "Meta",
+        "label": "marked versions"
+      },
+      {
+        "id": "morn-com",
+        "from": "Morning",
+        "to": "Commerce",
+        "label": "products"
+      },
+      {
+        "id": "morn-tasks",
+        "from": "Morning",
+        "to": "Tasks",
+        "label": "missing hand-offs"
+      },
+      {
+        "id": "agent-wf",
+        "from": "Agent",
+        "to": "Workfront",
+        "label": "read, draft"
+      },
+      {
+        "id": "agent-gen",
+        "from": "Agent",
+        "to": "GenStudio",
+        "label": "draft variants"
+      }
+    ],
+    "types": [
+      {
+        "id": "work",
+        "label": "Work & Approval",
+        "nodes": [
+          "Workfront",
+          "Approver",
+          "Tasks"
+        ]
+      },
+      {
+        "id": "library",
+        "label": "Asset Library",
+        "nodes": [
+          "DAM",
+          "Meta",
+          "Processing",
+          "DM",
+          "Hub"
+        ]
+      },
+      {
+        "id": "gen",
+        "label": "Generation",
+        "nodes": [
+          "GenStudio",
+          "Firefly",
+          "Facts"
+        ]
+      },
+      {
+        "id": "auto",
+        "label": "Hand-offs",
+        "nodes": [
+          "Events",
+          "Action",
+          "State",
+          "Morning"
+        ]
+      }
+    ]
+  },
+  "assets": {
+    "icon": "icon.png"
+  },
+  "aiVisuals": {
+    "requirements": "assets/generated/ai-visuals/requirements.jpg",
+    "capacity": "assets/generated/ai-visuals/capacity.jpg"
+  },
+  "explainerComic": "assets/generated/comic/interview-comic.jpg"
+}

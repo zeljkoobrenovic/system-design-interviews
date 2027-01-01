@@ -436,6 +436,48 @@
       ]
     },
     {
+      "id": "building-on-adobe",
+      "name": "Building on Adobe",
+      "datasets": [
+        {
+          "id": "adobe-commerce-storefront",
+          "name": "Global Storefront & Launch (Adobe Commerce + AEM)",
+          "path": "data/adobe-commerce-storefront/interview.json"
+        },
+        {
+          "id": "adobe-customer-engagement",
+          "name": "Consent-Aware Engagement (Adobe Experience Platform)",
+          "path": "data/adobe-customer-engagement/interview.json"
+        },
+        {
+          "id": "adobe-content-supply-chain",
+          "name": "Content Supply Chain (Workfront + AEM Assets + GenStudio)",
+          "path": "data/adobe-content-supply-chain/interview.json"
+        }
+      ]
+    },
+    {
+      "id": "building-on-databricks",
+      "name": "Building on Databricks",
+      "datasets": [
+        {
+          "id": "databricks-data-pipeline",
+          "name": "Nightly Data Products (Lakeflow + Unity Catalog)",
+          "path": "data/databricks-data-pipeline/interview.json"
+        },
+        {
+          "id": "databricks-forecast-app",
+          "name": "Crossing Forecast & Quay App (MLflow + Lakebase)",
+          "path": "data/databricks-forecast-app/interview.json"
+        },
+        {
+          "id": "databricks-maintenance-agent",
+          "name": "Governed Maintenance Agent (Genie + AI Search)",
+          "path": "data/databricks-maintenance-agent/interview.json"
+        }
+      ]
+    },
+    {
       "id": "embedded-and-firmware",
       "name": "Embedded & Firmware",
       "datasets": [

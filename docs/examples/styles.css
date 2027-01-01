@@ -121,6 +121,22 @@ button:disabled {
     height: calc(100vh - 60px);
 }
 
+/* Explorer: fill what the header leaves, whatever its height, so that the
+   bottom of the sidebar is never pushed below the window. */
+@media (min-width: 721px) {
+    body:has(> .layout) {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+    }
+
+    body > .layout {
+        flex: 1;
+        min-height: 0;
+        height: auto;
+    }
+}
+
 .sidebar {
     background: var(--panel);
     border-right: 1px solid var(--border);
@@ -141,6 +157,20 @@ button:disabled {
     margin-bottom: 10px;
     padding-top: 10px;
     border-top: 1px solid var(--border);
+}
+
+/* Raw dataset link: the very last item in the sidebar, below Settings. */
+.nav-source-link {
+    padding: 10px 18px 4px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--accent);
+    text-decoration: none;
+}
+
+.nav-source-link:hover,
+.nav-source-link:focus-visible {
+    text-decoration: underline;
 }
 
 .setting-field {

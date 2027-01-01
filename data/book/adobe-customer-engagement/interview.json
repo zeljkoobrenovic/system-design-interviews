@@ -1,0 +1,2971 @@
+{
+  "title": "Consent-Aware Customer Engagement on Adobe Experience Platform — System Design",
+  "description": "Design the system that decides which of 3.1 million known customers gets which message, when, and whether they allowed it, built on Adobe Experience Platform, Real-Time CDP, Journey Optimizer and Adobe Campaign. The themes are streaming versus batch, deterministic identity, audience delay, event-driven journeys, a fail-closed consent check, one decider per message and real erasure. Based on the fictional Averdine Appliances from the book 'ADOBE: Architecting Business Systems on Adobe's Platform'; product behaviour is as Adobe documented it in December 2026.",
+  "requirementsDiagram": [
+    "graph LR",
+    "  Act[Customer acts]",
+    "  Know[One trusted profile]",
+    "  Decide[Right message, right time]",
+    "  Allow[Permission checked now]",
+    "  Send[One message sent]",
+    "  Act --> Know",
+    "  Know --> Decide",
+    "  Decide --> Allow",
+    "  Allow --> Send"
+  ],
+  "capacityDiagram": [
+    "graph LR",
+    "  Visits[41k visits a day]",
+    "  Events[~830k events a day]",
+    "  Profiles[3.1M profiles]",
+    "  Yes[1.2M opted in]",
+    "  Send[~85 emails/s planned send]",
+    "  Visits --> Events",
+    "  Events --> Profiles",
+    "  Profiles --> Yes",
+    "  Yes --> Send"
+  ],
+  "requirements": {
+    "functional": [
+      "Collect web, app, shop, telephone-order and registration events into one profile per customer.",
+      "Select audiences by rule and send them to messaging and advertising tools.",
+      "React to individual behaviour (cart, registration, subscription) with timely messages.",
+      "Record each marketing yes or no once and apply it in every sender.",
+      "Coordinate event-started and planned messages so that one person gets at most one marketing message a day.",
+      "Delete a person across all stores on request, with evidence."
+    ],
+    "nonFunctional": [
+      "No marketing message without an explicit, current yes; outages fail closed.",
+      "A purchase in any channel stops related messages within about 15 minutes.",
+      "Never merge two people, even at the cost of temporary duplicates.",
+      "Each audience has a known end-to-end delay and an owner.",
+      "Past permission can be proven for any send date.",
+      "Silent failures are found by active tests, not by complaints."
+    ]
+  },
+  "capacity": [
+    {
+      "label": "Known customers",
+      "value": "3.1M",
+      "note": "1.2M with a recorded marketing yes"
+    },
+    {
+      "label": "Events",
+      "value": "~830,000 / day",
+      "note": "41,300 visits x 20 events (assumed): ~10/s average, ~50/s at 5x peak"
+    },
+    {
+      "label": "Planned send",
+      "value": "1.2M in 4 h",
+      "note": "~85 messages/s; consent is compared as a list, not one call per person"
+    },
+    {
+      "label": "Streaming to profile",
+      "value": "< 15 min at p95",
+      "note": "Adobe's published expectation for consumer data"
+    },
+    {
+      "label": "Streaming to lake",
+      "value": "< 60 min",
+      "note": "So a message can precede the report that explains it"
+    },
+    {
+      "label": "Fast path, end to end",
+      "value": "~25 min",
+      "note": "15 + 10 min; up to 1 in 10 may take longer, since both are 95% figures"
+    },
+    {
+      "label": "Slow path",
+      "value": "up to 47 h",
+      "note": "Load at 02:00 after evaluation at 01:00; reversing the order gives 26 h"
+    },
+    {
+      "label": "Size limits",
+      "value": "64 KB event, 10 KB profile record",
+      "note": "An 80-line order of ~16 KB starts a journey but is missing from the profile"
+    },
+    {
+      "label": "Identity graph",
+      "value": "50 identities max",
+      "note": "Too generous to stop a 20-person shared tablet"
+    }
+  ],
+  "api": [
+    {
+      "method": "POST",
+      "path": "Edge Network: sendEvent (Web SDK)",
+      "description": "One behavioural event, with identity and measurement consent.",
+      "request": "{ xdm: { eventType, identityMap, web, productListItems } }",
+      "response": "{ handle: [ identity, personalization ] }"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/consents/{customerNumber}/{channel}",
+      "description": "Append an answer to the consent ledger.",
+      "request": "{ answer, givenAt, place, wordingVersion }",
+      "response": "201 { answerId }"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/consents/{customerNumber}/{channel}",
+      "description": "The only question a sender asks.",
+      "request": "(customer number and channel in path)",
+      "response": "{ answer: yes | no | unknown, since }"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/consents:compare",
+      "description": "Bulk check of a planned selection.",
+      "request": "{ channel, customerNumbers[] }",
+      "response": "{ allowed[], removed[] }"
+    },
+    {
+      "method": "GET",
+      "path": "/data/core/ups/segment/definitions",
+      "description": "Nightly check of each audience's evaluation mode.",
+      "request": "?evaluationInfo.continuous.enabled=true",
+      "response": "{ segments: [ { name, expression, evaluationInfo } ] }"
+    },
+    {
+      "method": "POST",
+      "path": "/data/core/privacy/jobs",
+      "description": "Delete one person in the named Adobe products.",
+      "request": "{ users: [ { key: case id, action: [delete], userIDs } ], include[], regulation }",
+      "response": "{ jobs: [ { jobId } ] }"
+    }
+  ],
+  "dataModel": [
+    {
+      "name": "consent_answer",
+      "note": "Append-only; the latest row per customer and channel is in force.",
+      "fields": [
+        {
+          "name": "answer_id",
+          "type": "uuid PK"
+        },
+        {
+          "name": "customer_number",
+          "type": "bigint"
+        },
+        {
+          "name": "channel",
+          "type": "varchar"
+        },
+        {
+          "name": "answer",
+          "type": "varchar"
+        },
+        {
+          "name": "given_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "place",
+          "type": "varchar"
+        },
+        {
+          "name": "wording_version",
+          "type": "varchar"
+        }
+      ]
+    },
+    {
+      "name": "message_decider",
+      "note": "One row per kind of message.",
+      "fields": [
+        {
+          "name": "message_kind",
+          "type": "varchar PK"
+        },
+        {
+          "name": "decider",
+          "type": "varchar"
+        },
+        {
+          "name": "starts_on",
+          "type": "varchar"
+        },
+        {
+          "name": "stops_on",
+          "type": "varchar"
+        },
+        {
+          "name": "permission_rule",
+          "type": "varchar"
+        },
+        {
+          "name": "owner",
+          "type": "varchar"
+        }
+      ]
+    },
+    {
+      "name": "send_reservation",
+      "note": "Planned offers fixed the evening before.",
+      "fields": [
+        {
+          "name": "customer_number",
+          "type": "bigint"
+        },
+        {
+          "name": "send_date",
+          "type": "date"
+        },
+        {
+          "name": "campaign_id",
+          "type": "varchar"
+        },
+        {
+          "name": "loaded_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "audience_register",
+      "note": "What each audience is for, and how late it may be.",
+      "fields": [
+        {
+          "name": "audience_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "decision",
+          "type": "varchar"
+        },
+        {
+          "name": "evaluation_mode",
+          "type": "varchar"
+        },
+        {
+          "name": "max_delay_minutes",
+          "type": "int"
+        },
+        {
+          "name": "size_low",
+          "type": "int"
+        },
+        {
+          "name": "size_high",
+          "type": "int"
+        },
+        {
+          "name": "owner",
+          "type": "varchar"
+        }
+      ]
+    },
+    {
+      "name": "erasure_case",
+      "note": "One deletion request with evidence per store.",
+      "fields": [
+        {
+          "name": "case_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "identifiers",
+          "type": "jsonb"
+        },
+        {
+          "name": "feeds_closed_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "store_results",
+          "type": "jsonb"
+        },
+        {
+          "name": "verified_at",
+          "type": "timestamp"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "naive",
+      "title": "1. Naive: Every Sender Keeps Its Own List (the baseline)",
+      "description": [
+        "The shop records orders and refusals. Once a month a file goes to Adobe Campaign, which matches customers by email address and sends planned offers from its own database. Each new channel gets its own file.",
+        "It works for a newsletter. Then Sofia buys an espresso machine on 12 May and declines marketing the same day. On 24 May she is offered a discount on the machine she already owns.",
+        "Nothing was broken. Campaign knew her under an older email address, so the file created a second Sofia with a 'no' beside the first one with a 'yes'. Running the import twelve more times changes nothing, because each run updates the new record and walks past the old one.",
+        "The baseline fails on three things the rest of the design has to supply: a shared identity, fresh events, and one place where a refusal counts."
+      ],
+      "view": {
+        "nodes": [
+          "Customer",
+          "Shop",
+          "Campaign",
+          "Delivery"
+        ],
+        "links": [
+          "cust-shop",
+          "campaign-delivery",
+          "delivery-cust",
+          {
+            "from": "Shop",
+            "to": "Campaign",
+            "label": "monthly file, keyed by email"
+          }
+        ],
+        "caption": "The shop exports customers monthly and Campaign sends from its own list, matched by email address.",
+        "highlight": [
+          "Campaign"
+        ]
+      },
+      "decisionPrompt": "Every system did its job and the wrong person got the email. Which missing component would have prevented it?",
+      "whyNow": [
+        "Seeing a correct system produce a wrong message shows what the platform is for."
+      ],
+      "concepts": [
+        {
+          "term": "Consent propagation",
+          "definition": "The path and delay by which a refusal reaches every system able to send.",
+          "whyItMatters": "Until it arrives, the sender acts on an old permission.",
+          "example": "A monthly file means up to a month of unwanted messages, or for ever if the key does not match."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Tool autonomy vs. one customer",
+          "description": "Teams move fast with their own lists, but nobody can answer 'what do we know and what may we send?' for one person.",
+          "chosen": "Share identity, consent and events; let teams keep their sending tools."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Copying consent codes between systems unchanged.",
+          "why": "In the shop's code 1 means subscribed; in Campaign's blackList field 1 means do not contact.",
+          "instead": "Write a value dictionary for every route and test both a yes and a no."
+        },
+        {
+          "trap": "Exporting only the answers that exist.",
+          "why": "The shop stores nothing for a customer who leaves the box empty, so their 'no' never leaves the building.",
+          "instead": "Build the export from the list of customers, and write an explicit no where no answer exists."
+        }
+      ],
+      "recap": {
+        "before": "Nothing.",
+        "after": "Planned mailings go out from a copied list.",
+        "newRisk": "Duplicate people, month-old facts, refusals that stop halfway."
+      },
+      "aiVisual": "assets/generated/ai-visuals/steps/01-naive.jpg"
+    },
+    {
+      "id": "collect",
+      "title": "2. Collect Events Once, Stream What Starts an Action",
+      "description": [
+        "Web SDK sends one event to Adobe's Edge Network. A datastream, a server-side setting, decides which products receive a copy. The page no longer runs a separate script per tool.",
+        "Everything else enters through source connectors, as a stream or as a batch. The difference is functional: events that arrive in a batch cannot start a journey. They load without error and nothing happens.",
+        "Behind the doors the way forks. Every record lands in the data lake. It reaches the profile store only if both its schema and its dataset were enabled for Profile. A forgotten switch loses nothing and raises no alarm.",
+        "Sizes matter too. The edge accepts events up to 64 KB, but the profile keeps records only up to 10 KB. A dealer's 80-line order at 16 KB can start a journey and be missing from the profile. Send the order number, the total and the product families, not every line."
+      ],
+      "options": [
+        {
+          "name": "Stream what acts, batch the rest (default)",
+          "description": "Carts, orders and registrations are streamed; history and reference data arrive nightly.",
+          "pros": [
+            "Journeys start and stop on current facts.",
+            "Bulk history stays cheap."
+          ],
+          "cons": [
+            "Two paths to monitor.",
+            "Rules mixing streamed and batch data may fall back to batch evaluation."
+          ],
+          "view": {
+            "nodes": [
+              "Customer",
+              "Shop",
+              "ERP",
+              "Edge",
+              "Sources",
+              "Lake",
+              "Profile"
+            ],
+            "links": [
+              "cust-edge",
+              "cust-shop",
+              "shop-sources",
+              "erp-sources",
+              "edge-lake",
+              "edge-profile",
+              "sources-lake",
+              "sources-profile"
+            ],
+            "caption": "Web events stream through the Edge Network; shop and ERP records arrive through source connectors.",
+            "highlight": [
+              "Edge",
+              "Sources"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-collect-opt1.jpg"
+        },
+        {
+          "name": "Nightly batch for everything",
+          "description": "One file per system per night.",
+          "pros": [
+            "Simple to run and to recount.",
+            "Enough for letters and planned mailings."
+          ],
+          "cons": [
+            "Cannot start a journey.",
+            "A refusal or purchase is up to a day old, before any evaluation delay."
+          ],
+          "view": {
+            "nodes": [
+              "Shop",
+              "ERP",
+              "Sources",
+              "Lake",
+              "Profile"
+            ],
+            "links": [
+              "shop-sources",
+              "erp-sources",
+              "sources-lake",
+              "sources-profile"
+            ],
+            "caption": "All systems deliver files that are loaded overnight.",
+            "highlight": [
+              "Sources"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-collect-opt2.jpg"
+        }
+      ],
+      "decisionPrompt": "Registrations load every night without error, but the welcome journey never starts. Why?",
+      "whyNow": [
+        "No later component can act on an event it never received."
+      ],
+      "concepts": [
+        {
+          "term": "Datastream",
+          "definition": "Server-side configuration that maps an incoming event to fields and destinations.",
+          "whyItMatters": "Routing changes need no website release, which also means they need their own review.",
+          "example": "One 'instruction opened' event feeds analytics and the profile."
+        },
+        {
+          "term": "Measurement consent vs. marketing consent",
+          "definition": "Permission to observe behaviour and permission to send offers are separate answers.",
+          "whyItMatters": "Web SDK enforces only the collection answer; the rest is the company's job.",
+          "example": "Sofia may be measured and must not be mailed."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Freshness vs. cost and effort",
+          "description": "Streaming every table is possible and mostly useless.",
+          "chosen": "Stream only what starts or stops a message. Ask each journey: what starts it, and what should end it?"
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Celebrating a green batch status.",
+          "why": "'Active' means the platform took what it was given, even if that was half a file.",
+          "instead": "Compare rows sent, received and ingested every morning."
+        },
+        {
+          "trap": "Copying the marketing answer into each event.",
+          "why": "The copy is stale as soon as the person changes their mind.",
+          "instead": "Read permission where it is kept, at the moment of sending."
+        }
+      ],
+      "recap": {
+        "before": "Monthly files.",
+        "after": "Streamed events and nightly history in one platform.",
+        "newRisk": "The records arrive, but whose are they?"
+      },
+      "view": {
+        "nodes": [
+          "Customer",
+          "Shop",
+          "ERP",
+          "Edge",
+          "Sources",
+          "Lake",
+          "Profile"
+        ],
+        "links": [
+          "cust-edge",
+          "cust-shop",
+          "shop-sources",
+          "erp-sources",
+          "edge-lake",
+          "edge-profile",
+          "sources-lake",
+          "sources-profile"
+        ],
+        "caption": "Web events stream through the Edge Network; shop and ERP records arrive through source connectors.",
+        "highlight": [
+          "Edge",
+          "Sources"
+        ]
+      },
+      "probeLinks": [
+        "aep-streaming",
+        "aep-datastreams",
+        "aep-profile-guardrails"
+      ]
+    },
+    {
+      "id": "identity",
+      "title": "3. Decide Who Is One Person",
+      "description": [
+        "Two identifiers in one record become linked. Everything connected by links is treated as one person. The platform does not know which identifiers deserve trust until it is told.",
+        "In Averdine's showrooms about 1,800 customers registered machines on 90 shared tablets. Each record held a customer number and the tablet's browser code, so strangers chained together into about 90 profiles. Built-in limits did not help, because twenty real people on a working tablet look normal.",
+        "The fix is a linking rule: mark the customer number as unique per graph and rank it above device identifiers. When two customer numbers would meet, the platform removes links until each graph has one.",
+        "Accept the opposite error. Someone who never signs in may have two profiles for a while. Two halves can be joined later; two strangers who were joined have already received each other's messages."
+      ],
+      "options": [
+        {
+          "name": "Customer number unique, devices ranked last (default)",
+          "description": "Deterministic joining on an identifier the company issues, with linking rules on.",
+          "pros": [
+            "Shared tablets and family computers cannot merge people.",
+            "Explainable: every link names the dataset that drew it."
+          ],
+          "cons": [
+            "Anonymous behaviour stays separate until sign-in.",
+            "Rules must be set before the first load, or data is repaired and reloaded."
+          ],
+          "view": {
+            "nodes": [
+              "Sources",
+              "Edge",
+              "Lake",
+              "Profile",
+              "Graph",
+              "EdgeProfile"
+            ],
+            "links": [
+              "edge-lake",
+              "edge-profile",
+              "sources-lake",
+              "sources-profile",
+              "profile-graph",
+              "profile-edgeprofile"
+            ],
+            "caption": "Records carry identifiers; linking rules keep one customer number per graph before profiles are assembled.",
+            "highlight": [
+              "Graph",
+              "Profile"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-identity-opt1.jpg"
+        },
+        {
+          "name": "Join on email address",
+          "description": "Treat email as the person.",
+          "pros": [
+            "Available in almost every system."
+          ],
+          "cons": [
+            "Couples and service desks share addresses, and people change them.",
+            "Repeats the failure that hit Sofia."
+          ],
+          "view": {
+            "nodes": [
+              "Sources",
+              "Lake",
+              "Profile",
+              "Graph"
+            ],
+            "links": [
+              "sources-lake",
+              "sources-profile",
+              "profile-graph"
+            ],
+            "caption": "Email links records across systems and links strangers as well.",
+            "highlight": [
+              "Graph"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-identity-opt2.jpg"
+        },
+        {
+          "name": "No graph",
+          "description": "Group records only by the primary identifier on each record.",
+          "pros": [
+            "No wrong merges through devices."
+          ],
+          "cons": [
+            "Gives up cross-device joining, the reason for having the platform."
+          ],
+          "view": {
+            "nodes": [
+              "Sources",
+              "Lake",
+              "Profile"
+            ],
+            "links": [
+              "sources-lake",
+              "sources-profile"
+            ],
+            "caption": "Each record stays with its own primary identifier.",
+            "highlight": [
+              "Profile"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-identity-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "Twenty people registered on one showroom tablet. How many profiles should exist, and which setting makes it so?",
+      "whyNow": [
+        "Consent, audiences and deletion all act on 'a person', so the definition must come first."
+      ],
+      "concepts": [
+        {
+          "term": "Graph collapse",
+          "definition": "Unrelated people merge through a shared or false identifier.",
+          "whyItMatters": "Their consent merges as well: the merge policy shows one of twenty answers.",
+          "example": "A service desk's own email typed for customers who gave none."
+        },
+        {
+          "term": "Merge policy",
+          "definition": "The rule that picks a value when sources disagree.",
+          "whyItMatters": "It chooses among values after the graph decided whose they are. It cannot repair a wrong join.",
+          "example": "'Most recent' means most recently loaded, so reloading an old file makes old addresses win."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Missed matches vs. wrong matches",
+          "description": "Loose rules raise recognition and merge strangers; strict rules leave duplicates.",
+          "chosen": "Prefer misses, since only misses can be repaired without an apology."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Diagnosing 'the customer is missing' by looking in one place.",
+          "why": "Lake, profile and graph fail separately.",
+          "instead": "Ask all three: absent everywhere means the load, absent only from the profile means the switch or record size, absent only from the graph means the identifiers."
+        }
+      ],
+      "deepDives": [
+        {
+          "title": "Find shared devices before they hurt",
+          "points": [
+            "Query raw rows in the lake: count distinct customer numbers per browser code and sort descending.",
+            "A browser with one or two customers is ordinary. Dozens means a shared device.",
+            "Run it before the first profile load, then monthly, because somebody will buy a new tablet."
+          ]
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "Showrooms replace paper registration cards with one shared tablet each",
+          "detection": "Distinct customers per device code, and complaints about other people's names in emails",
+          "attractor": "Registration becomes a public act on shared equipment. A device stops meaning a person, and up to twenty people share one answer about marketing.",
+          "business": "Keep showroom registration quick without mixing up customers.",
+          "residue": "Customer number is unique per graph, devices rank last, and a monthly query finds devices with many customers.",
+          "components": [
+            "Sources",
+            "Graph",
+            "Profile",
+            "Consent"
+          ],
+          "group": "Customers"
+        }
+      ],
+      "recap": {
+        "before": "Rows with unrelated marks.",
+        "after": "One customer number per person, by rule.",
+        "newRisk": "We know who people are; now choose whom to address, and how fresh the choice is."
+      },
+      "view": {
+        "nodes": [
+          "Sources",
+          "Edge",
+          "Lake",
+          "Profile",
+          "Graph",
+          "EdgeProfile"
+        ],
+        "links": [
+          "edge-lake",
+          "edge-profile",
+          "sources-lake",
+          "sources-profile",
+          "profile-graph",
+          "profile-edgeprofile"
+        ],
+        "caption": "Records carry identifiers; linking rules keep one customer number per graph before profiles are assembled.",
+        "highlight": [
+          "Graph",
+          "Profile"
+        ]
+      },
+      "probeLinks": [
+        "aep-linking-rules",
+        "aep-merge-policies"
+      ]
+    },
+    {
+      "id": "audiences",
+      "title": "4. Choose Audiences by Decision and Delay",
+      "description": [
+        "Name the decision before the audience. 'Owners without a filter subscription' describes people. 'In March we send them one letter' decides something, and tells you how fresh the list must be and when it can be deleted.",
+        "Rules are evaluated in three modes. Batch covers any rule, once a day. Streaming reacts as data arrives, but only to events of the last 24 hours. Edge answers during the page request with the narrowest rules.",
+        "The platform picks the mode from the rule. A colleague who adds one harmless condition can move an audience from minutes to once a day, and nobody is told.",
+        "Add up the whole path, not the evaluation alone: arrival, evaluation and delivery. Two nightly jobs in the wrong order can make a purchase wait 47 hours. Swapping them cuts that to 26 at no cost."
+      ],
+      "options": [
+        {
+          "name": "Batch evaluation",
+          "description": "All profiles, every 24 hours.",
+          "pros": [
+            "Accepts every rule.",
+            "Ideal for letters and planned email."
+          ],
+          "cons": [
+            "Someone who bought this morning is still on the list tonight."
+          ],
+          "view": {
+            "nodes": [
+              "Profile",
+              "Seg",
+              "Campaign",
+              "Dest",
+              "Ads",
+              "Obs",
+              "Sources"
+            ],
+            "links": [
+              "sources-profile",
+              "seg-profile",
+              "seg-dest",
+              "dest-ads",
+              "seg-campaign",
+              "obs-seg",
+              "obs-sources"
+            ],
+            "caption": "A daily run scans all profiles and hands lists to Campaign and destinations.",
+            "highlight": [
+              "Seg"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-audiences-opt1.jpg"
+        },
+        {
+          "name": "Streaming evaluation",
+          "description": "As each event reaches the profile.",
+          "pros": [
+            "Within minutes of the event.",
+            "Feeds journeys and live destinations."
+          ],
+          "cons": [
+            "Event window of at most a day.",
+            "Mixing batch-loaded and streamed data falls back to batch."
+          ],
+          "view": {
+            "nodes": [
+              "Edge",
+              "Profile",
+              "Seg",
+              "AJO",
+              "Dest",
+              "Ads",
+              "Obs"
+            ],
+            "links": [
+              "edge-profile",
+              "seg-profile",
+              "seg-dest",
+              "dest-ads",
+              "seg-ajo",
+              "profile-ajo",
+              "obs-seg"
+            ],
+            "caption": "A qualifying event moves one person in or out of the audience at once.",
+            "highlight": [
+              "Seg"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-audiences-opt2.jpg"
+        },
+        {
+          "name": "Edge evaluation",
+          "description": "During the request, near the visitor.",
+          "pros": [
+            "Same-page or next-page personalization."
+          ],
+          "cons": [
+            "Works from a partial copy that expires.",
+            "A customer who returns after a month may not be recognized at first."
+          ],
+          "view": {
+            "nodes": [
+              "Customer",
+              "Edge",
+              "Profile",
+              "EdgeProfile",
+              "Seg"
+            ],
+            "links": [
+              "cust-edge",
+              "edge-profile",
+              "profile-edgeprofile",
+              "seg-profile",
+              {
+                "from": "Edge",
+                "to": "EdgeProfile",
+                "label": "lookup in request"
+              },
+              {
+                "from": "EdgeProfile",
+                "to": "Seg",
+                "label": "edge-eligible rules"
+              }
+            ],
+            "caption": "The page asks the edge copy of the profile while the visitor waits.",
+            "highlight": [
+              "EdgeProfile"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-audiences-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "The audience has 100,000 people and the ad network reports 61,000. Where did 39,000 go?",
+      "whyNow": [
+        "With trustworthy profiles, a rule finally selects people and not records."
+      ],
+      "concepts": [
+        {
+          "term": "End-to-end delay",
+          "definition": "Time from the act to the moment the acting tool knows of it.",
+          "whyItMatters": "Product names describe one leg of the trip.",
+          "example": "Streamed: under 15 min to profile plus under 10 min to an HTTP destination, each at the 95th percentile."
+        },
+        {
+          "term": "Activation funnel",
+          "definition": "The steps at which people drop out between audience and recipient.",
+          "whyItMatters": "'Excluded for consent' is a success, 'failed' is a fault, and 'not matched' happens on the other side.",
+          "example": "Do not try to drive exclusions to zero."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Speed vs. expressiveness",
+          "description": "Faster modes accept simpler rules.",
+          "chosen": "Batch by default; streaming only where an action within the hour changes the outcome."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Sending many attributes to a destination.",
+          "why": "By default, rewriting an unchanged value still triggers an export, so every customer goes out every night.",
+          "instead": "Send few attributes, and load only real changes."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "Nightly load and nightly evaluation are scheduled by different teams.",
+          "mitigation": "Publish one timeline, and start evaluation after the load has been verified."
+        }
+      ],
+      "recap": {
+        "before": "Everyone is reachable.",
+        "after": "Audiences with an owner, a mode and a known delay.",
+        "newRisk": "Being selected is not yet permission to be written to."
+      },
+      "view": {
+        "nodes": [
+          "Profile",
+          "Seg",
+          "Campaign",
+          "Dest",
+          "Ads",
+          "Obs",
+          "Sources"
+        ],
+        "links": [
+          "sources-profile",
+          "seg-profile",
+          "seg-dest",
+          "dest-ads",
+          "seg-campaign",
+          "obs-seg",
+          "obs-sources"
+        ],
+        "caption": "A daily run scans all profiles and hands lists to Campaign and destinations.",
+        "highlight": [
+          "Seg"
+        ]
+      },
+      "probeLinks": [
+        "aep-segmentation",
+        "aep-streaming-segmentation",
+        "aep-export-behavior"
+      ]
+    },
+    {
+      "id": "journey",
+      "title": "5. Send on Events: Wait, Then Look Again",
+      "description": [
+        "A cart event starts a journey for one person. It waits three hours and then sends a reminder. During those hours the customer may have bought the blender by telephone.",
+        "So a journey needs events that stop it as well as the one that starts it. An exit rule on the order event applies at every step, including an email a colleague adds next spring. An exit by audience can take up to ten minutes, which is long enough to be wrong.",
+        "Telephone orders live only in the ERP, so the ERP must stream them too. A journey cannot react to what never reached it.",
+        "Then set the clocks. By default a faulty step may be resumed for up to 72 hours and email delivery retried for up to 84. For a cart reminder that means 'You left something!' on Friday about Tuesday's cart. Shorten both to the time the message stays true."
+      ],
+      "view": {
+        "nodes": [
+          "Customer",
+          "Edge",
+          "Profile",
+          "ERP",
+          "Sources",
+          "AJO",
+          "Delivery"
+        ],
+        "links": [
+          "cust-edge",
+          "erp-sources",
+          "edge-profile",
+          "sources-profile",
+          "profile-ajo",
+          "ajo-delivery",
+          "delivery-cust"
+        ],
+        "caption": "A streamed cart event starts the journey; a streamed order from any channel ends it.",
+        "highlight": [
+          "AJO"
+        ]
+      },
+      "decisionPrompt": "The customer bought by phone during the three-hour wait. Which event tells the journey?",
+      "whyNow": [
+        "Fresh events and identities exist, so a message can follow behaviour."
+      ],
+      "concepts": [
+        {
+          "term": "Exit criterion",
+          "definition": "An event that removes a person from a journey at any step.",
+          "whyItMatters": "It protects steps that do not exist yet.",
+          "example": "'Has ordered' ends the cart reminder."
+        },
+        {
+          "term": "Message validity",
+          "definition": "How long the sentence in a message stays true.",
+          "whyItMatters": "Retry settings should never outlive it.",
+          "example": "Invoice: weeks. Cart reminder: hours."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Delivery effort vs. relevance",
+          "description": "Long retries raise delivery rates and deliver stale messages.",
+          "chosen": "Cap retries at the validity of the message: six hours for marketing email."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Trusting test mode for timing.",
+          "why": "It shortens waits to ten seconds and ignores quiet hours, and it sends real messages.",
+          "instead": "Use invented customers with addresses you own, and run one real three-hour wait."
+        }
+      ],
+      "flows": [
+        {
+          "name": "Cart reminder that checks the world again",
+          "note": "The exit event works in every step; consent follows in the next step of the design.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Customer",
+                "label": "Customer Browser / App"
+              },
+              {
+                "id": "Edge",
+                "label": "Edge Network + Datastream"
+              },
+              {
+                "id": "Profile",
+                "label": "Profile Store"
+              },
+              {
+                "id": "AJO",
+                "label": "Journey Optimizer"
+              },
+              {
+                "id": "ERP",
+                "label": "ERP (orders from all channels)"
+              },
+              {
+                "id": "Delivery",
+                "label": "Email / Push Delivery"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Customer",
+                "to": "Edge",
+                "arrow": "->>",
+                "label": "blender in cart, leaves"
+              },
+              {
+                "from": "Edge",
+                "to": "Profile",
+                "arrow": "->>",
+                "label": "cart event"
+              },
+              {
+                "from": "Profile",
+                "to": "AJO",
+                "arrow": "->>",
+                "label": "start journey"
+              },
+              {
+                "from": "AJO",
+                "to": "AJO",
+                "arrow": "->>",
+                "label": "wait 3 hours"
+              },
+              {
+                "type": "alt",
+                "label": "ordered by telephone meanwhile",
+                "messages": [
+                  {
+                    "from": "ERP",
+                    "to": "Profile",
+                    "arrow": "->>",
+                    "label": "streamed order event"
+                  },
+                  {
+                    "from": "Profile",
+                    "to": "AJO",
+                    "arrow": "->>",
+                    "label": "exit event, journey ends"
+                  }
+                ],
+                "else": {
+                  "label": "no order known",
+                  "messages": [
+                    {
+                      "from": "AJO",
+                      "to": "Profile",
+                      "arrow": "->>",
+                      "label": "read profile again"
+                    },
+                    {
+                      "from": "AJO",
+                      "to": "Delivery",
+                      "arrow": "->>",
+                      "label": "reminder, valid for 6 hours"
+                    },
+                    {
+                      "from": "Delivery",
+                      "to": "Customer",
+                      "arrow": "-->>",
+                      "label": "email"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "AJO"
+          ]
+        }
+      ],
+      "recap": {
+        "before": "Messages on the calendar.",
+        "after": "Messages that follow and respect what just happened.",
+        "newRisk": "The journey still trusts an empty consent field."
+      },
+      "probeLinks": [
+        "ajo-guardrails",
+        "ajo-journey-properties"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/05-journey.jpg"
+    },
+    {
+      "id": "consent",
+      "title": "6. Make a Refusal Hold Everywhere",
+      "description": [
+        "Journey Optimizer honours a recorded no, but by default it treats an empty consent field as consent. A refusal still travelling in tonight's file looks exactly like permission.",
+        "So consent gets a system of its own: a small service with an append-only ledger of who answered what, when, where and under which wording. The answers are legal proof, and they outlive any sending tool.",
+        "Every sender asks it. Journey Optimizer calls it directly before the email step. Campaign compares its whole list with it shortly before the planned send.",
+        "Only one result permits sending: an explicit yes. A no, an unknown customer, an error and a timeout all end the journey. Write the condition as 'answer equals yes', never as 'answer is not no', because an empty answer is not a no."
+      ],
+      "options": [
+        {
+          "name": "Consent service beside the platform (default)",
+          "description": "A company-owned ledger that every sender queries.",
+          "pros": [
+            "One answer for Adobe and non-Adobe senders.",
+            "The freshest possible read, at the moment of sending.",
+            "The company controls retention, restore and evidence."
+          ],
+          "cons": [
+            "A service to build, run and protect.",
+            "When it is down, marketing stops."
+          ],
+          "view": {
+            "nodes": [
+              "Customer",
+              "Shop",
+              "Consent",
+              "ConsentDB",
+              "Profile",
+              "AJO",
+              "Campaign",
+              "Delivery"
+            ],
+            "links": [
+              "cust-shop",
+              "profile-ajo",
+              "ajo-consent",
+              "campaign-consent",
+              "shop-consent",
+              "consent-db",
+              "consent-profile",
+              "ajo-delivery",
+              "campaign-delivery",
+              "delivery-cust"
+            ],
+            "caption": "The shop writes answers once. Both senders ask the service, and the profile holds only a copy.",
+            "highlight": [
+              "Consent",
+              "ConsentDB"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-consent-opt1.jpg"
+        },
+        {
+          "name": "Consent policies in the platform",
+          "description": "Use profile consent fields with enforced policies.",
+          "pros": [
+            "No extra service; the check happens inside Adobe's products."
+          ],
+          "cons": [
+            "Needs the Healthcare Shield or Privacy and Security Shield add-on.",
+            "Changed policies reach custom actions in running journeys only every six hours.",
+            "Campaign and non-Adobe senders need a path of their own."
+          ],
+          "view": {
+            "nodes": [
+              "Customer",
+              "Shop",
+              "Sources",
+              "Profile",
+              "AJO",
+              "Delivery"
+            ],
+            "links": [
+              "cust-shop",
+              "shop-sources",
+              "sources-profile",
+              "profile-ajo",
+              "ajo-delivery",
+              "delivery-cust"
+            ],
+            "caption": "The profile's consent field is enforced by policy when a journey sends.",
+            "highlight": [
+              "Profile"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-consent-opt2.jpg"
+        },
+        {
+          "name": "Product defaults",
+          "description": "Rely on each product's own opt-out list.",
+          "pros": [
+            "Nothing to build."
+          ],
+          "cons": [
+            "An empty field counts as yes.",
+            "Opting out in one product does not reach another."
+          ],
+          "view": {
+            "nodes": [
+              "Customer",
+              "Shop",
+              "Sources",
+              "Profile",
+              "AJO",
+              "Campaign",
+              "Delivery"
+            ],
+            "links": [
+              "cust-shop",
+              "shop-sources",
+              "sources-profile",
+              "profile-ajo",
+              "ajo-delivery",
+              "campaign-delivery",
+              "delivery-cust",
+              {
+                "from": "Shop",
+                "to": "Campaign",
+                "label": "monthly file"
+              }
+            ],
+            "caption": "Each sender keeps its own list of refusals.",
+            "highlight": [
+              "AJO",
+              "Campaign"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-consent-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "The consent service times out. Does the email go out?",
+      "whyNow": [
+        "The journey can now send at the right moment, including to someone who refused this morning."
+      ],
+      "concepts": [
+        {
+          "term": "Fail-closed check",
+          "definition": "Any result other than an explicit permission blocks the action.",
+          "whyItMatters": "It turns outages into missed messages, not into violations.",
+          "example": "jo_status_code timedout: end the journey."
+        },
+        {
+          "term": "Default-deny backfill",
+          "definition": "Before the first send, write an explicit value for every customer, with an assumed no where nothing is known.",
+          "whyItMatters": "It removes the ambiguity of an empty field.",
+          "example": "Experience Platform has the value 'dn' for an assumed no."
+        },
+        {
+          "term": "Append-only consent ledger",
+          "definition": "Answers are added, never overwritten; the latest one is in force.",
+          "whyItMatters": "It can prove what was true on the day of a send.",
+          "example": "Yes in 2024, no on 12 May 2026: the March email was lawful, the 24 May email was not."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Reach vs. permission",
+          "description": "Failing closed loses some legitimate messages in every outage.",
+          "chosen": "One reminder too few is better than one message to somebody who refused."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Writing yes into the 'any' channel field when people were asked about email.",
+          "why": "It grants text messages too.",
+          "instead": "Store only the channels that were asked about, and keep 'never asked' as an answer."
+        },
+        {
+          "trap": "Testing only the yes and the no.",
+          "why": "The unknown customer and the switched-off service are the cases that leak.",
+          "instead": "Send five invented people: yes, no, unknown, orders during the wait, and yes with the service down. Only the first gets an email."
+        }
+      ],
+      "flows": [
+        {
+          "name": "The last question before sending",
+          "note": "One row sends, every other outcome ends.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "AJO",
+                "label": "Journey Optimizer"
+              },
+              {
+                "id": "Consent",
+                "label": "Consent Record Service"
+              },
+              {
+                "id": "ConsentDB",
+                "label": "Consent Ledger"
+              },
+              {
+                "id": "Delivery",
+                "label": "Email / Push Delivery"
+              }
+            ],
+            "messages": [
+              {
+                "from": "AJO",
+                "to": "Consent",
+                "arrow": "->>",
+                "label": "may I send marketing email to 104233?"
+              },
+              {
+                "from": "Consent",
+                "to": "ConsentDB",
+                "arrow": "->>",
+                "label": "latest answer for channel"
+              },
+              {
+                "type": "alt",
+                "label": "explicit yes",
+                "messages": [
+                  {
+                    "from": "ConsentDB",
+                    "to": "Consent",
+                    "arrow": "-->>",
+                    "label": "yes, 2026-03-02"
+                  },
+                  {
+                    "from": "Consent",
+                    "to": "AJO",
+                    "arrow": "-->>",
+                    "label": "yes"
+                  },
+                  {
+                    "from": "AJO",
+                    "to": "Delivery",
+                    "arrow": "->>",
+                    "label": "send"
+                  }
+                ],
+                "else": {
+                  "label": "no, unknown, error or timeout",
+                  "messages": [
+                    {
+                      "from": "Consent",
+                      "to": "AJO",
+                      "arrow": "-->>",
+                      "label": "anything else, or silence"
+                    },
+                    {
+                      "from": "AJO",
+                      "to": "AJO",
+                      "arrow": "->>",
+                      "label": "end journey, count the reason"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Consent"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Consent service down for an hour",
+          "expectedBehavior": "No marketing leaves. Order confirmations continue, because they are service messages.",
+          "mitigation": "Alarm on the rate of ended journeys, a second instance, and no replay of expired reminders."
+        },
+        {
+          "scenario": "Certificate authority changes on Adobe's side",
+          "expectedBehavior": "Mutual TLS calls start to fail for some connections.",
+          "mitigation": "Subscribe to the notice, trust both chains during the change, and watch the error share per cause."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A regulator asks for proof of permission for a sample of messages sent over the past two years",
+          "detection": "An information request naming recipients and dates",
+          "attractor": "Permission stops being a current flag and becomes historical evidence. What matters is what was known at the time of each send.",
+          "business": "Answer within the deadline, from records instead of recollections.",
+          "residue": "Already survived. The ledger is append-only with time, place and wording, and each send is logged by its one decider, so the state on any date can be read back.",
+          "components": [
+            "Consent",
+            "ConsentDB",
+            "AJO",
+            "Campaign"
+          ],
+          "group": "Regulation",
+          "survived": true
+        }
+      ],
+      "recap": {
+        "before": "Several opt-out lists, none complete.",
+        "after": "One ledger, asked by every sender, where silence means no.",
+        "newRisk": "Two senders with valid permission can still write on the same afternoon."
+      },
+      "view": {
+        "nodes": [
+          "Customer",
+          "Shop",
+          "Consent",
+          "ConsentDB",
+          "Profile",
+          "AJO",
+          "Campaign",
+          "Delivery"
+        ],
+        "links": [
+          "cust-shop",
+          "profile-ajo",
+          "ajo-consent",
+          "campaign-consent",
+          "shop-consent",
+          "consent-db",
+          "consent-profile",
+          "ajo-delivery",
+          "campaign-delivery",
+          "delivery-cust"
+        ],
+        "caption": "The shop writes answers once. Both senders ask the service, and the profile holds only a copy.",
+        "highlight": [
+          "Consent",
+          "ConsentDB"
+        ]
+      },
+      "probeLinks": [
+        "ajo-consent",
+        "ajo-action-response",
+        "aep-consent-type"
+      ]
+    },
+    {
+      "id": "decider",
+      "title": "7. One Decider per Kind of Message",
+      "description": [
+        "On 1 December a customer received a cart reminder and a planned offer for the same blender, hours after buying it by telephone. Each product had passed its own checks. Neither counted the other's messages.",
+        "Write one table that gives each kind of message a single deciding system. Order notices belong to Commerce, event-started messages to Journey Optimizer, planned offers to Campaign.",
+        "Where two kinds can reach the same person, add precedence. At 18:00 Campaign fixes tomorrow's selection and reserves those people. Overnight the date is loaded. Next day every marketing journey skips anyone reserved for that day.",
+        "The rule needs an answer for a failed load. If the number of dates loaded does not match the number of people selected by 08:00, the planned offer does not go out that day."
+      ],
+      "view": {
+        "nodes": [
+          "Profile",
+          "Seg",
+          "AJO",
+          "Campaign",
+          "Precedence",
+          "Consent",
+          "Delivery",
+          "Customer"
+        ],
+        "links": [
+          "seg-profile",
+          "seg-ajo",
+          "seg-campaign",
+          "profile-ajo",
+          "ajo-consent",
+          "campaign-consent",
+          "consent-profile",
+          "ajo-prec",
+          "campaign-prec",
+          "ajo-delivery",
+          "campaign-delivery",
+          "delivery-cust"
+        ],
+        "caption": "Campaign reserves tomorrow's recipients. Journey Optimizer reads the reservation before sending, and both still ask for consent.",
+        "highlight": [
+          "Precedence"
+        ]
+      },
+      "decisionPrompt": "Journey Optimizer caps marketing at one message a day. Campaign sends one too. How many does the customer get?",
+      "whyNow": [
+        "Permission answers 'may we?'. Two senders also need an answer to 'who goes first?'."
+      ],
+      "concepts": [
+        {
+          "term": "Decider",
+          "definition": "The one system that makes the final choice for a kind of message.",
+          "whyItMatters": "Checks by several systems are not one decision.",
+          "example": "Planned offers: Campaign. Cart reminders: Journey Optimizer."
+        },
+        {
+          "term": "Frequency cap scope",
+          "definition": "A cap counts the messages its own product delivered.",
+          "whyItMatters": "Nobody has shown that it counts another product's, so do not promise a company-wide limit.",
+          "example": "Test it: send from Campaign, then let a capped journey try."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Consolidate senders vs. coordinate them",
+          "description": "One sending product removes the problem but needs a migration; coordination needs a handover that can fail.",
+          "chosen": "Coordinate now by reservation, and move planned offers over when Campaign's support date forces a decision."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Labelling an offer as a service message.",
+          "why": "It then bypasses opt-out link and cap.",
+          "instead": "Let the data protection officer, not the campaign team, set the kind."
+        }
+      ],
+      "flows": [
+        {
+          "name": "Precedence for a planned offer",
+          "note": "A missing confirmation stops the planned send, not the customers' peace.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Campaign",
+                "label": "Adobe Campaign"
+              },
+              {
+                "id": "Precedence",
+                "label": "Send Precedence Table"
+              },
+              {
+                "id": "Consent",
+                "label": "Consent Record Service"
+              },
+              {
+                "id": "AJO",
+                "label": "Journey Optimizer"
+              },
+              {
+                "id": "Delivery",
+                "label": "Email / Push Delivery"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Campaign",
+                "to": "Precedence",
+                "arrow": "->>",
+                "label": "18:00 reserve 41,200 people for tomorrow"
+              },
+              {
+                "from": "Precedence",
+                "to": "Campaign",
+                "arrow": "-->>",
+                "label": "08:00 count of dates loaded"
+              },
+              {
+                "type": "alt",
+                "label": "counts match",
+                "messages": [
+                  {
+                    "from": "Campaign",
+                    "to": "Consent",
+                    "arrow": "->>",
+                    "label": "compare list with latest answers"
+                  },
+                  {
+                    "from": "Consent",
+                    "to": "Campaign",
+                    "arrow": "-->>",
+                    "label": "remove new refusals"
+                  },
+                  {
+                    "from": "Campaign",
+                    "to": "Delivery",
+                    "arrow": "->>",
+                    "label": "planned offer"
+                  },
+                  {
+                    "from": "AJO",
+                    "to": "Precedence",
+                    "arrow": "->>",
+                    "label": "reserved today?"
+                  },
+                  {
+                    "from": "Precedence",
+                    "to": "AJO",
+                    "arrow": "-->>",
+                    "label": "yes, skip marketing"
+                  }
+                ],
+                "else": {
+                  "label": "counts differ",
+                  "messages": [
+                    {
+                      "from": "Campaign",
+                      "to": "Campaign",
+                      "arrow": "->>",
+                      "label": "postpone, select again on a later evening"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Precedence"
+          ]
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "A planned send to everyone counts as 1.2 million engaged profiles for the next twelve months.",
+          "mitigation": "Decide large announcements against the licence metric beforehand; the usage forecast does not know your plans."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "The company acquires a brand with its own newsletter tool and overlapping customers",
+          "detection": "A new sending domain, and customers asking why they hear from both",
+          "attractor": "'The company' now speaks with two voices to one mailbox, and a refusal given to one brand may or may not cover the other.",
+          "business": "Respect refusals across brands without forcing one tool.",
+          "residue": "The consent question carries a brand and a channel, the decider table gains a line, and no sender goes live before the invented customers pass.",
+          "components": [
+            "Consent",
+            "Precedence",
+            "Campaign",
+            "AJO",
+            "Canary"
+          ],
+          "group": "Organization"
+        }
+      ],
+      "recap": {
+        "before": "Independent senders with independent caps.",
+        "after": "One decider per kind, plus a reservation between them.",
+        "newRisk": "Someone asks to be forgotten, and last night's file remembers."
+      },
+      "probeLinks": [
+        "campaign-pressure",
+        "ajo-guardrails"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/07-decider.jpg"
+    },
+    {
+      "id": "operate",
+      "title": "8. Forget People, and Keep Proving It Works",
+      "description": [
+        "Deleting a person is a workflow across stores. Collect every identifier first, register the person on a deletion list that all feeds must respect, then delete store by store. In the other order, tonight's feed brings them back.",
+        "One Privacy Service job reaches the connected Adobe products if they are named and every identifier is included. Campaign, the shop and the ERP need routes of their own, and some order records must be kept by law.",
+        "'Complete' does not mean deleted. Privacy Service reports success even when it found nobody, so a mistyped digit looks like a perfect deletion. Look the person up before and after, in each store.",
+        "Then keep testing the whole design with invented customers. They refuse, order, vanish and return against every sender, on a schedule and before each new journey goes live. Nobody complains about an email that should not have been sent to someone else, so no other alarm exists."
+      ],
+      "view": {
+        "nodes": [
+          "Erase",
+          "DelList",
+          "PrivacySvc",
+          "Sources",
+          "Lake",
+          "Graph",
+          "Profile",
+          "Campaign",
+          "Shop",
+          "AJO",
+          "Consent",
+          "Canary",
+          "Obs",
+          "Seg"
+        ],
+        "links": [
+          "shop-sources",
+          "sources-lake",
+          "sources-profile",
+          "profile-graph",
+          "seg-profile",
+          "profile-ajo",
+          "shop-consent",
+          "consent-profile",
+          "erase-list",
+          "erase-privacy",
+          "privacy-profile",
+          "privacy-lake",
+          "privacy-graph",
+          "erase-campaign",
+          "erase-shop",
+          "list-sources",
+          "canary-ajo",
+          "canary-campaign",
+          "canary-consent",
+          "obs-seg",
+          "obs-sources",
+          "obs-consent"
+        ],
+        "caption": "The coordinator closes the feeds, deletes in each store and checks again; invented customers test every sender.",
+        "highlight": [
+          "Erase",
+          "DelList",
+          "Canary"
+        ]
+      },
+      "decisionPrompt": "The privacy job says 'complete' and the customer is back on Monday. What did you miss?",
+      "whyNow": [
+        "A design that collects people must also be able to let go of them, and to show that it does."
+      ],
+      "concepts": [
+        {
+          "term": "Suppression list",
+          "definition": "A minimal record of whom never to import again.",
+          "whyItMatters": "You must remember that someone wants to be forgotten.",
+          "example": "Hashed customer numbers applied as a filter on every feed."
+        },
+        {
+          "term": "Synthetic customer",
+          "definition": "An invented person with a known correct treatment.",
+          "whyItMatters": "It detects messages that should not exist, which no delivery metric shows.",
+          "example": "The one who said no must receive nothing, from any sender, every week."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Erasure vs. legal retention",
+          "description": "Invoices must be kept while marketing data must go.",
+          "chosen": "Delete in marketing stores, restrict use in finance stores, and tell the customer which is which."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Using 'record delete' for privacy requests.",
+          "why": "Adobe says it is for data cleaning, with a monthly limit.",
+          "instead": "Use Privacy Service, and tell the team that answers such letters."
+        },
+        {
+          "trap": "Setting a shorter event expiry without asking.",
+          "why": "It deletes old events at once, and audiences that look back a year go on answering wrongly.",
+          "instead": "Ask every audience owner how far back their rules look."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "A nightly load is repeated after a failure",
+          "expectedBehavior": "The lake keeps both copies; the profile drops events that have the same id.",
+          "mitigation": "Stable event ids, and one deduplicating view that every report reads."
+        },
+        {
+          "scenario": "An audience returns 0 or 200,000 people instead of 46,000",
+          "expectedBehavior": "No send happens until a person has looked.",
+          "mitigation": "Size bands on every audience, with a hold instead of a warning."
+        },
+        {
+          "scenario": "An audience silently moves from streaming to batch",
+          "expectedBehavior": "The owner is told the next morning.",
+          "mitigation": "Nightly comparison of each audience's evaluation mode with yesterday's."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "Customers start sending access and deletion requests through bulk privacy apps",
+          "detection": "Requests per week, and identical wording across senders",
+          "attractor": "Forgetting becomes a daily volume process with a deadline instead of a rare favour handled by one expert.",
+          "business": "Meet the deadline without growing the team in step with requests.",
+          "residue": "Requests become cases with states and evidence, identifiers are collected automatically, and completed jobs are copied into the case before they expire after 30 days.",
+          "components": [
+            "Erase",
+            "DelList",
+            "PrivacySvc",
+            "Shop",
+            "Campaign"
+          ],
+          "group": "Society"
+        },
+        {
+          "stressor": "The vendor retires the older campaign product and sets an end-of-support date",
+          "detection": "Support matrix updates and partner notices",
+          "attractor": "A tool that held the company's selection rules for years becomes a deadline.",
+          "business": "Replace the sender without touching permission or identity.",
+          "residue": "Already survived in structure. Consent, precedence and identity live outside the sender, so the replacement takes over one line of the decider table and runs in parallel until every difference is explained.",
+          "components": [
+            "Campaign",
+            "Consent",
+            "Precedence",
+            "Seg"
+          ],
+          "group": "Suppliers",
+          "survived": true
+        }
+      ],
+      "recap": {
+        "before": "Data only ever arrived.",
+        "after": "People can leave, and every promise is tested by someone invented.",
+        "newRisk": "The remaining risk is organizational: a new sender nobody put on the table."
+      },
+      "probeLinks": [
+        "aep-privacy-service",
+        "aep-profile-privacy"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/08-operate.jpg"
+    }
+  ],
+  "finalDesign": {
+    "title": "Final Design",
+    "description": "Events stream through the Edge Network and connectors into lake and profile, where linking rules keep people apart. Audiences and events feed two senders, each the sole decider for its kinds of message. Both read precedence and ask the consent service, which alone can say yes. A deletion coordinator closes feeds before erasing, and invented customers test every path.",
+    "view": {
+      "nodes": [
+        "Customer",
+        "Shop",
+        "ERP",
+        "Edge",
+        "Sources",
+        "Lake",
+        "Graph",
+        "Profile",
+        "EdgeProfile",
+        "Seg",
+        "Dest",
+        "Ads",
+        "AJO",
+        "Campaign",
+        "Precedence",
+        "Consent",
+        "ConsentDB",
+        "Delivery",
+        "Erase",
+        "DelList",
+        "PrivacySvc",
+        "Canary",
+        "Obs"
+      ],
+      "links": [
+        "cust-edge",
+        "cust-shop",
+        "shop-sources",
+        "erp-sources",
+        "edge-lake",
+        "edge-profile",
+        "sources-lake",
+        "sources-profile",
+        "profile-graph",
+        "profile-edgeprofile",
+        "seg-profile",
+        "seg-dest",
+        "dest-ads",
+        "seg-ajo",
+        "seg-campaign",
+        "profile-ajo",
+        "ajo-consent",
+        "campaign-consent",
+        "shop-consent",
+        "consent-db",
+        "consent-profile",
+        "ajo-prec",
+        "campaign-prec",
+        "ajo-delivery",
+        "campaign-delivery",
+        "delivery-cust",
+        "erase-list",
+        "erase-privacy",
+        "privacy-profile",
+        "privacy-lake",
+        "privacy-graph",
+        "erase-campaign",
+        "erase-shop",
+        "list-sources",
+        "canary-ajo",
+        "canary-campaign",
+        "canary-consent",
+        "obs-seg",
+        "obs-sources",
+        "obs-consent"
+      ],
+      "caption": "The platform knows, the senders decide, and the consent service permits; erasure and tests work across all three.",
+      "groups": [
+        "platform",
+        "senders",
+        "trust"
+      ]
+    },
+    "aiVisual": "assets/generated/ai-visuals/final-design.jpg"
+  },
+  "satisfies": {
+    "functional": [
+      {
+        "requirement": "One profile from all channels",
+        "how": "Streaming for acts, batch for history, joined on customer number.",
+        "steps": [
+          "collect",
+          "identity"
+        ]
+      },
+      {
+        "requirement": "Select and send audiences",
+        "how": "Three evaluation modes chosen by decision, with an activation funnel.",
+        "steps": [
+          "audiences"
+        ]
+      },
+      {
+        "requirement": "React to behaviour",
+        "how": "Event-started journeys with exit events and bounded retries.",
+        "steps": [
+          "journey"
+        ]
+      },
+      {
+        "requirement": "One yes or no",
+        "how": "Append-only consent service asked by every sender.",
+        "steps": [
+          "consent"
+        ]
+      },
+      {
+        "requirement": "At most one marketing message a day",
+        "how": "Decider table, evening reservation, and a cap within each product.",
+        "steps": [
+          "decider"
+        ]
+      },
+      {
+        "requirement": "Delete on request",
+        "how": "Feeds closed first, one Privacy Service job plus own routes, verified lookup.",
+        "steps": [
+          "operate"
+        ]
+      }
+    ],
+    "nonFunctional": [
+      {
+        "requirement": "No message without an explicit yes",
+        "how": "Fail-closed condition and default-deny backfill.",
+        "steps": [
+          "consent"
+        ]
+      },
+      {
+        "requirement": "Purchase stops messages in ~15 min",
+        "how": "Orders streamed from shop and ERP; exit by event.",
+        "steps": [
+          "collect",
+          "journey"
+        ]
+      },
+      {
+        "requirement": "Never merge two people",
+        "how": "Unique customer number and ranked namespaces.",
+        "steps": [
+          "identity"
+        ]
+      },
+      {
+        "requirement": "Known delay per audience",
+        "how": "Audience register, one timeline, nightly mode check.",
+        "steps": [
+          "audiences",
+          "operate"
+        ]
+      },
+      {
+        "requirement": "Provable past permission",
+        "how": "Ledger with time, place and wording.",
+        "steps": [
+          "consent"
+        ]
+      },
+      {
+        "requirement": "Active detection",
+        "how": "Invented customers and size bands.",
+        "steps": [
+          "operate"
+        ]
+      }
+    ]
+  },
+  "technologyChoices": [
+    {
+      "concern": "Event collection and ingestion (this design: Adobe Web SDK + Edge Network)",
+      "steps": [
+        "collect"
+      ],
+      "selfHosted": [
+        {
+          "name": "Snowplow",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Apache Kafka",
+          "icon": "assets/tech-icons/kafka.png"
+        },
+        {
+          "name": "Debezium",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Kinesis",
+            "icon": "assets/tech-icons/Arch_Amazon-Kinesis_64.png"
+          },
+          {
+            "name": "API Gateway",
+            "icon": "assets/tech-icons/Arch_Amazon-API-Gateway_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Pub/Sub",
+            "icon": "assets/tech-icons/IntegrationServices-512-color.png"
+          },
+          {
+            "name": "Dataflow",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Event Hubs",
+            "icon": "assets/tech-icons/00039-icon-service-Event-Hubs.svg"
+          },
+          {
+            "name": "Stream Analytics",
+            "icon": "assets/tech-icons/00042-icon-service-Stream-Analytics-Jobs.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "The Edge Network is included and feeds every Adobe product from one event.",
+        "An open collector keeps raw events under your control and portable, at the price of operating it."
+      ],
+      "makesIrrelevant": "Datastreams remove per-vendor page scripts and the release each change used to need."
+    },
+    {
+      "concern": "Customer profile and identity (this design: Real-Time CDP)",
+      "steps": [
+        "identity",
+        "audiences"
+      ],
+      "selfHosted": [
+        {
+          "name": "Apache Unomi",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "PostgreSQL",
+          "icon": "assets/tech-icons/postgresql.png"
+        },
+        {
+          "name": "ClickHouse",
+          "icon": "assets/tech-icons/clickhouse.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "AWS Entity Resolution",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "DynamoDB",
+            "icon": "assets/tech-icons/Arch_Amazon-DynamoDB_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "BigQuery",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          },
+          {
+            "name": "Bigtable",
+            "icon": "assets/tech-icons/Databases-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Dynamics 365 Customer Insights",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Cosmos DB",
+            "icon": "assets/tech-icons/10121-icon-service-Azure-Cosmos-DB.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "A warehouse-native build is enough when all decisions can wait a day. Name three decisions that need fresher data before buying a CDP.",
+        "Federated audience composition is a middle way: query the warehouse and bring back only the list."
+      ],
+      "makesIrrelevant": "A CDP removes the identity-graph service and activation connectors, not the linking rules."
+    },
+    {
+      "concern": "Journey orchestration and sending (this design: Journey Optimizer + Campaign)",
+      "steps": [
+        "journey",
+        "decider"
+      ],
+      "selfHosted": [
+        {
+          "name": "Temporal",
+          "icon": "assets/tech-icons/temporal.png"
+        },
+        {
+          "name": "Mautic",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Postfix",
+          "icon": "assets/tech-icons/postfix.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Step Functions",
+            "icon": "assets/tech-icons/Arch_AWS-Step-Functions_64.png"
+          },
+          {
+            "name": "SES",
+            "icon": "assets/tech-icons/Arch_Amazon-Simple-Email-Service_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Workflows",
+            "icon": "assets/tech-icons/IntegrationServices-512-color.png"
+          },
+          {
+            "name": "Firebase Cloud Messaging",
+            "icon": "assets/tech-icons/fcm.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Logic Apps",
+            "icon": "assets/tech-icons/10363-icon-service-Logic-Apps-Custom-Connector.svg"
+          },
+          {
+            "name": "Azure Communication Services",
+            "icon": "assets/tech-icons/00968-icon-service-Azure-Communication-Services.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Marketers must be able to change journeys without a release, which general workflow engines do not offer.",
+        "Transactional messages can stay with the shop."
+      ],
+      "makesIrrelevant": "A managed sender removes reputation, bounce and retry handling."
+    },
+    {
+      "concern": "Consent service and ledger",
+      "steps": [
+        "consent",
+        "operate"
+      ],
+      "selfHosted": [
+        {
+          "name": "PostgreSQL",
+          "icon": "assets/tech-icons/postgresql.png"
+        },
+        {
+          "name": "Keycloak",
+          "icon": "assets/tech-icons/keycloak.png"
+        },
+        {
+          "name": "Spring Boot",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Aurora PostgreSQL",
+            "icon": "assets/tech-icons/Arch_Amazon-Aurora_64.png"
+          },
+          {
+            "name": "ECS",
+            "icon": "assets/tech-icons/Arch_Amazon-Elastic-Container-Service_64.png"
+          },
+          {
+            "name": "Secrets Manager",
+            "icon": "assets/tech-icons/Arch_AWS-Secrets-Manager_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Cloud SQL",
+            "icon": "assets/tech-icons/Databases-512-color.png"
+          },
+          {
+            "name": "Cloud Run",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Database for PostgreSQL",
+            "icon": "assets/tech-icons/02827-icon-service-Azure-Database-PostgreSQL-Server-Group.svg"
+          },
+          {
+            "name": "Azure Container Apps",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Built beside Adobe because the evidence must outlive any sending tool and be restorable by the company.",
+        "The load is tiny; spend the effort on backup, access control and uptime."
+      ],
+      "makesIrrelevant": "Commercial consent platforms can replace the ledger if all senders can query them at the moment of sending."
+    },
+    {
+      "concern": "Monitoring and synthetic customers",
+      "steps": [
+        "audiences",
+        "operate"
+      ],
+      "selfHosted": [
+        {
+          "name": "Prometheus",
+          "icon": "assets/tech-icons/prometheus.png"
+        },
+        {
+          "name": "Grafana",
+          "icon": "assets/tech-icons/grafana.png"
+        },
+        {
+          "name": "Playwright",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "CloudWatch",
+            "icon": "assets/tech-icons/Arch_Amazon-CloudWatch_64.png"
+          },
+          {
+            "name": "Lambda",
+            "icon": "assets/tech-icons/Arch_AWS-Lambda_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Cloud Monitoring",
+            "icon": "assets/tech-icons/Operations-512-color.png"
+          },
+          {
+            "name": "Cloud Scheduler",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Monitor",
+            "icon": "assets/tech-icons/00001-icon-service-Monitor.svg"
+          },
+          {
+            "name": "Azure Functions",
+            "icon": "assets/tech-icons/10029-icon-service-Function-Apps.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Delivery dashboards show what was sent. Only known test people show what should not have been sent."
+      ],
+      "makesIrrelevant": "Nothing in the Adobe stack makes the invented customers unnecessary."
+    }
+  ],
+  "interviewScript": [
+    {
+      "phase": "Scope",
+      "time": "0-5 min",
+      "say": [
+        "Ask who can send today, and by which key each of them knows a customer.",
+        "State the hard requirement: no message without an explicit current yes."
+      ]
+    },
+    {
+      "phase": "Baseline",
+      "time": "5-10 min",
+      "say": [
+        "Tell the two-Sofias story, and derive identity, freshness and consent from it."
+      ]
+    },
+    {
+      "phase": "Platform",
+      "time": "10-23 min",
+      "say": [
+        "Stream what acts, batch the rest.",
+        "Make the customer number unique per graph.",
+        "Add up arrival, evaluation and delivery delay."
+      ]
+    },
+    {
+      "phase": "Decide and permit",
+      "time": "23-38 min",
+      "say": [
+        "Walk the cart reminder with an exit event.",
+        "Show that only an explicit yes sends, and list the four outcomes that end.",
+        "One decider per kind, with a reservation."
+      ]
+    },
+    {
+      "phase": "Erase and prove",
+      "time": "38-45 min",
+      "say": [
+        "Close feeds before deleting.",
+        "Five invented customers, run for ever."
+      ]
+    }
+  ],
+  "levelVariants": [
+    {
+      "level": "Mid-level",
+      "expectations": [
+        "Separates streaming from batch and explains why one cannot start a journey.",
+        "Keeps a central consent store.",
+        "Avoids email as the sole key."
+      ]
+    },
+    {
+      "level": "Senior",
+      "expectations": [
+        "Prefers missed matches over wrong ones and can configure for it.",
+        "Fails closed and handles the empty answer.",
+        "Computes end-to-end audience delay."
+      ]
+    },
+    {
+      "level": "Staff / Architect",
+      "expectations": [
+        "Assigns one decider per message kind across products.",
+        "Designs erasure with feed suppression and verification.",
+        "Builds evidence and synthetic tests, and asks which decisions justify the platform at all."
+      ]
+    }
+  ],
+  "followUps": [
+    "How would you retire Adobe Campaign and move planned offers to Journey Optimizer without a double-send week?",
+    "Anonymous visitors become known at sign-in. What happens to their earlier events?",
+    "How would you let customers choose topics and frequency instead of only yes or no?",
+    "An AI agent proposes to approve and send reminders itself. Where do you draw the line?",
+    "Could a warehouse plus a simple sender meet these requirements? What would you lose?"
+  ],
+  "toProbeFurther": {
+    "links": [
+      {
+        "id": "aep-streaming",
+        "group": "Collection, profile and identity",
+        "groupDescription": "How records enter Experience Platform and become people.",
+        "title": "Streaming ingestion overview",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/ingestion/streaming/overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Published latency expectations for lake and profile."
+      },
+      {
+        "id": "aep-datastreams",
+        "group": "Collection, profile and identity",
+        "groupDescription": "How records enter Experience Platform and become people.",
+        "title": "Datastreams overview",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/datastreams/overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Server-side routing of one event to many products."
+      },
+      {
+        "id": "aep-linking-rules",
+        "group": "Collection, profile and identity",
+        "groupDescription": "How records enter Experience Platform and become people.",
+        "title": "Identity graph linking rules",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/identity/features/identity-graph-linking-rules/overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Graph collapse, and the rules that prevent it."
+      },
+      {
+        "id": "aep-merge-policies",
+        "group": "Collection, profile and identity",
+        "groupDescription": "How records enter Experience Platform and become people.",
+        "title": "Merge policies",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/profile/merge-policies/overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "How conflicting values are resolved."
+      },
+      {
+        "id": "aep-profile-guardrails",
+        "group": "Collection, profile and identity",
+        "groupDescription": "How records enter Experience Platform and become people.",
+        "title": "Profile guardrails",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/profile/guardrails",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Record size, event counts and other limits."
+      },
+      {
+        "id": "aep-segmentation",
+        "group": "Audiences and journeys",
+        "groupDescription": "Evaluation modes, activation and orchestration.",
+        "title": "Segmentation Service",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/segmentation/home",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Batch, streaming and edge evaluation."
+      },
+      {
+        "id": "aep-streaming-segmentation",
+        "group": "Audiences and journeys",
+        "groupDescription": "Evaluation modes, activation and orchestration.",
+        "title": "Streaming segmentation",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/segmentation/methods/streaming-segmentation",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Which rules qualify, and when they fall back to batch."
+      },
+      {
+        "id": "aep-export-behavior",
+        "group": "Audiences and journeys",
+        "groupDescription": "Evaluation modes, activation and orchestration.",
+        "title": "Profile export behaviour",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/destinations/how-destinations-work/profile-export-behavior",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "What triggers an export, including unchanged values."
+      },
+      {
+        "id": "ajo-guardrails",
+        "group": "Audiences and journeys",
+        "groupDescription": "Evaluation modes, activation and orchestration.",
+        "title": "Journey Optimizer guardrails",
+        "url": "https://experienceleague.adobe.com/en/docs/journey-optimizer/using/get-started/essentials/guardrails",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Why batch events do not start journeys, and other limits."
+      },
+      {
+        "id": "ajo-journey-properties",
+        "group": "Audiences and journeys",
+        "groupDescription": "Evaluation modes, activation and orchestration.",
+        "title": "Journey properties",
+        "url": "https://experienceleague.adobe.com/en/docs/journey-optimizer/using/orchestrate-journeys/create-journey/journey-properties",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Exit criteria, timeouts and resume windows."
+      },
+      {
+        "id": "ajo-action-response",
+        "group": "Audiences and journeys",
+        "groupDescription": "Evaluation modes, activation and orchestration.",
+        "title": "Custom action responses",
+        "url": "https://experienceleague.adobe.com/en/docs/journey-optimizer/using/configure-journeys/action-journeys/action-response",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Status codes for a fail-closed branch."
+      },
+      {
+        "id": "ajo-consent",
+        "group": "Consent and privacy",
+        "groupDescription": "Where permission is read and how people are deleted.",
+        "title": "Consent in Journey Optimizer",
+        "url": "https://experienceleague.adobe.com/en/docs/journey-optimizer/using/privacy/consent/consent",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Documents that an empty field counts as consent."
+      },
+      {
+        "id": "aep-consent-type",
+        "group": "Consent and privacy",
+        "groupDescription": "Where permission is read and how people are deleted.",
+        "title": "Consents and Preferences data type",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/xdm/data-types/consents",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Values, channels and the strong word 'any'."
+      },
+      {
+        "id": "aep-privacy-service",
+        "group": "Consent and privacy",
+        "groupDescription": "Where permission is read and how people are deleted.",
+        "title": "Privacy Service overview",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/privacy/home",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Why a completed job may have found nobody."
+      },
+      {
+        "id": "aep-profile-privacy",
+        "group": "Consent and privacy",
+        "groupDescription": "Where permission is read and how people are deleted.",
+        "title": "Privacy requests in Profile",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-platform/profile/privacy",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Identifiers, and the risk of data that arrives during deletion."
+      },
+      {
+        "id": "campaign-pressure",
+        "group": "Consent and privacy",
+        "groupDescription": "Where permission is read and how people are deleted.",
+        "title": "Campaign pressure rules",
+        "url": "https://experienceleague.adobe.com/en/docs/campaign/automation/campaign-optimization/pressure-rules",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "How Campaign limits its own messages."
+      }
+    ]
+  },
+  "highLevelArchitecture": {
+    "nodes": [
+      {
+        "id": "Customer",
+        "label": "Customer Browser / App",
+        "type": "client",
+        "category": "boundary",
+        "traits": [],
+        "description": "Where people browse, leave carts, answer the cookie banner and read messages."
+      },
+      {
+        "id": "Shop",
+        "label": "Web Shop (Adobe Commerce)",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Owns accounts and web orders, and is where a customer usually says yes or no to marketing."
+      },
+      {
+        "id": "ERP",
+        "label": "ERP (orders from all channels)",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Knows telephone orders the web shop never sees."
+      },
+      {
+        "id": "Edge",
+        "label": "Edge Network + Datastream",
+        "type": "gateway",
+        "category": "traffic",
+        "traits": [
+          "stateless"
+        ],
+        "description": "Receives one event from Web SDK and, by configuration, passes it to several Adobe products."
+      },
+      {
+        "id": "Sources",
+        "label": "Source Connectors",
+        "type": "worker",
+        "category": "async",
+        "traits": [],
+        "description": "Bring records from other systems as a stream or in batches."
+      },
+      {
+        "id": "Lake",
+        "label": "Data Lake",
+        "type": "object-storage",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Every ingested row, for analysis and repair."
+      },
+      {
+        "id": "Graph",
+        "label": "Identity Graph",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful",
+          "derived"
+        ],
+        "description": "Links between identifiers believed to belong to one person."
+      },
+      {
+        "id": "Profile",
+        "label": "Profile Store",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful",
+          "derived"
+        ],
+        "description": "Pieces of each person's data, assembled on demand with the graph and a merge policy."
+      },
+      {
+        "id": "EdgeProfile",
+        "label": "Edge Profile",
+        "type": "cache",
+        "category": "state",
+        "traits": [
+          "derived"
+        ],
+        "description": "Partial copy near the visitor; by default gone 14 days after last use."
+      },
+      {
+        "id": "Seg",
+        "label": "Segmentation Service",
+        "type": "worker",
+        "category": "compute",
+        "traits": [],
+        "description": "Evaluates audience rules in batch, streaming or edge mode."
+      },
+      {
+        "id": "Dest",
+        "label": "Destinations",
+        "type": "gateway",
+        "category": "traffic",
+        "traits": [],
+        "description": "Connections that send audiences to other tools, after policy checks."
+      },
+      {
+        "id": "Ads",
+        "label": "Advertising Networks",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "Receive audiences and match them against their own users."
+      },
+      {
+        "id": "AJO",
+        "label": "Journey Optimizer",
+        "type": "orchestrator",
+        "category": "compute",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Runs event-started journeys: wait, check, decide, send."
+      },
+      {
+        "id": "Campaign",
+        "label": "Adobe Campaign",
+        "type": "orchestrator",
+        "category": "compute",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Sends planned offers to large selections from a database of its own."
+      },
+      {
+        "id": "Consent",
+        "label": "Consent Record Service",
+        "type": "service",
+        "category": "compute",
+        "traits": [],
+        "description": "Company-built service that answers one question: may we send marketing to this person now?"
+      },
+      {
+        "id": "ConsentDB",
+        "label": "Consent Ledger",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Append-only answers with time, place, wording and channel. The legal proof."
+      },
+      {
+        "id": "Precedence",
+        "label": "Send Precedence Table",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "One decider per kind of message, and who is reserved for a planned send today."
+      },
+      {
+        "id": "Delivery",
+        "label": "Email / Push Delivery",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "Sending infrastructure and the receiving mailboxes."
+      },
+      {
+        "id": "Erase",
+        "label": "Deletion Coordinator",
+        "type": "orchestrator",
+        "category": "compute",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Runs one deletion case across every store."
+      },
+      {
+        "id": "DelList",
+        "label": "Deletion List",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Identifiers every feed must leave out, so deleted people do not return."
+      },
+      {
+        "id": "PrivacySvc",
+        "label": "Adobe Privacy Service",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "Accepts one job and deletes in the connected Adobe products."
+      },
+      {
+        "id": "Canary",
+        "label": "Invented-Customer Tests",
+        "type": "worker",
+        "category": "ops",
+        "traits": [],
+        "description": "Synthetic people who said yes, no or nothing, checked against every sender."
+      },
+      {
+        "id": "Obs",
+        "label": "Delay & Audience Alarms",
+        "type": "observability",
+        "category": "ops",
+        "traits": [],
+        "description": "Watches load counts, audience size and evaluation method, and consent errors."
+      }
+    ],
+    "links": [
+      {
+        "id": "cust-edge",
+        "from": "Customer",
+        "to": "Edge",
+        "label": "event with measurement consent"
+      },
+      {
+        "id": "cust-shop",
+        "from": "Customer",
+        "to": "Shop",
+        "label": "order, account, yes or no"
+      },
+      {
+        "id": "shop-sources",
+        "from": "Shop",
+        "to": "Sources",
+        "label": "orders, accounts"
+      },
+      {
+        "id": "erp-sources",
+        "from": "ERP",
+        "to": "Sources",
+        "label": "telephone orders"
+      },
+      {
+        "id": "edge-lake",
+        "from": "Edge",
+        "to": "Lake",
+        "label": "event rows"
+      },
+      {
+        "id": "edge-profile",
+        "from": "Edge",
+        "to": "Profile",
+        "label": "event, if enabled"
+      },
+      {
+        "id": "sources-lake",
+        "from": "Sources",
+        "to": "Lake",
+        "label": "rows"
+      },
+      {
+        "id": "sources-profile",
+        "from": "Sources",
+        "to": "Profile",
+        "label": "enabled datasets"
+      },
+      {
+        "id": "profile-graph",
+        "from": "Profile",
+        "to": "Graph",
+        "label": "follow links"
+      },
+      {
+        "id": "profile-edgeprofile",
+        "from": "Profile",
+        "to": "EdgeProfile",
+        "label": "project subset"
+      },
+      {
+        "id": "seg-profile",
+        "from": "Seg",
+        "to": "Profile",
+        "label": "evaluate rules"
+      },
+      {
+        "id": "seg-dest",
+        "from": "Seg",
+        "to": "Dest",
+        "label": "entries and exits"
+      },
+      {
+        "id": "dest-ads",
+        "from": "Dest",
+        "to": "Ads",
+        "label": "allowed identities"
+      },
+      {
+        "id": "seg-ajo",
+        "from": "Seg",
+        "to": "AJO",
+        "label": "audience"
+      },
+      {
+        "id": "seg-campaign",
+        "from": "Seg",
+        "to": "Campaign",
+        "label": "audience file"
+      },
+      {
+        "id": "profile-ajo",
+        "from": "Profile",
+        "to": "AJO",
+        "label": "events, attributes"
+      },
+      {
+        "id": "ajo-consent",
+        "from": "AJO",
+        "to": "Consent",
+        "label": "may I send now?"
+      },
+      {
+        "id": "campaign-consent",
+        "from": "Campaign",
+        "to": "Consent",
+        "label": "compare list before send"
+      },
+      {
+        "id": "shop-consent",
+        "from": "Shop",
+        "to": "Consent",
+        "label": "answer given"
+      },
+      {
+        "id": "consent-db",
+        "from": "Consent",
+        "to": "ConsentDB",
+        "label": "append, read latest"
+      },
+      {
+        "id": "consent-profile",
+        "from": "Consent",
+        "to": "Profile",
+        "label": "copy of answer"
+      },
+      {
+        "id": "ajo-prec",
+        "from": "AJO",
+        "to": "Precedence",
+        "label": "reserved today?"
+      },
+      {
+        "id": "campaign-prec",
+        "from": "Campaign",
+        "to": "Precedence",
+        "label": "reserve selection"
+      },
+      {
+        "id": "ajo-delivery",
+        "from": "AJO",
+        "to": "Delivery",
+        "label": "message"
+      },
+      {
+        "id": "campaign-delivery",
+        "from": "Campaign",
+        "to": "Delivery",
+        "label": "message"
+      },
+      {
+        "id": "delivery-cust",
+        "from": "Delivery",
+        "to": "Customer",
+        "label": "email, push"
+      },
+      {
+        "id": "erase-list",
+        "from": "Erase",
+        "to": "DelList",
+        "label": "register first"
+      },
+      {
+        "id": "erase-privacy",
+        "from": "Erase",
+        "to": "PrivacySvc",
+        "label": "one job, all identifiers"
+      },
+      {
+        "id": "privacy-profile",
+        "from": "PrivacySvc",
+        "to": "Profile",
+        "label": "delete"
+      },
+      {
+        "id": "privacy-lake",
+        "from": "PrivacySvc",
+        "to": "Lake",
+        "label": "delete"
+      },
+      {
+        "id": "privacy-graph",
+        "from": "PrivacySvc",
+        "to": "Graph",
+        "label": "delete links"
+      },
+      {
+        "id": "erase-campaign",
+        "from": "Erase",
+        "to": "Campaign",
+        "label": "delete by own route"
+      },
+      {
+        "id": "erase-shop",
+        "from": "Erase",
+        "to": "Shop",
+        "label": "delete or anonymize"
+      },
+      {
+        "id": "list-sources",
+        "from": "DelList",
+        "to": "Sources",
+        "label": "filter feed"
+      },
+      {
+        "id": "canary-ajo",
+        "from": "Canary",
+        "to": "AJO",
+        "label": "test journeys"
+      },
+      {
+        "id": "canary-campaign",
+        "from": "Canary",
+        "to": "Campaign",
+        "label": "test selections"
+      },
+      {
+        "id": "canary-consent",
+        "from": "Canary",
+        "to": "Consent",
+        "label": "known answers"
+      },
+      {
+        "id": "obs-seg",
+        "from": "Obs",
+        "to": "Seg",
+        "label": "size, method"
+      },
+      {
+        "id": "obs-sources",
+        "from": "Obs",
+        "to": "Sources",
+        "label": "sent vs taken"
+      },
+      {
+        "id": "obs-consent",
+        "from": "Obs",
+        "to": "Consent",
+        "label": "errors, latency"
+      }
+    ],
+    "types": [
+      {
+        "id": "platform",
+        "label": "Experience Platform",
+        "nodes": [
+          "Edge",
+          "Sources",
+          "Lake",
+          "Graph",
+          "Profile",
+          "EdgeProfile",
+          "Seg",
+          "Dest"
+        ]
+      },
+      {
+        "id": "senders",
+        "label": "Senders",
+        "nodes": [
+          "AJO",
+          "Campaign",
+          "Precedence"
+        ]
+      },
+      {
+        "id": "trust",
+        "label": "Consent & Privacy",
+        "nodes": [
+          "Consent",
+          "ConsentDB",
+          "Erase",
+          "DelList"
+        ]
+      }
+    ]
+  },
+  "assets": {
+    "icon": "icon.png"
+  },
+  "aiVisuals": {
+    "requirements": "assets/generated/ai-visuals/requirements.jpg",
+    "capacity": "assets/generated/ai-visuals/capacity.jpg"
+  },
+  "explainerComic": "assets/generated/comic/interview-comic.jpg"
+}
