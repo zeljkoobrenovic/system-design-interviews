@@ -1,0 +1,3260 @@
+{
+  "title": "Global Storefront & Product Launch on Adobe Commerce + AEM — System Design",
+  "description": "Design the web platform on which a maker of kitchen appliances launches one product in 22 countries, 17 languages, nine web shops and a dealer portal on one morning, built with Adobe Commerce, Experience Manager, Edge Delivery Services and App Builder beside an SAP ERP. Traffic is modest. The difficulty is ownership, copies, service-model limits and joins that say 'accepted' before anything has happened. Based on the fictional Averdine Appliances from the book 'ADOBE: Architecting Business Systems on Adobe's Platform'; product behaviour is as Adobe documented it in December 2026.",
+  "requirementsDiagram": [
+    "graph LR",
+    "  Editors[Editors publish 22 sites]",
+    "  Shop[Shoppers browse and buy]",
+    "  Dealers[Dealers buy at agreed prices]",
+    "  Platform[Launch platform]",
+    "  Fulfil[ERP ships and invoices]",
+    "  Editors --> Platform",
+    "  Shop --> Platform",
+    "  Dealers --> Platform",
+    "  Platform --> Fulfil"
+  ],
+  "capacityDiagram": [
+    "graph LR",
+    "  Visits[41k visits on launch day]",
+    "  Views[~330k page views]",
+    "  Orders[up to 15k orders a day]",
+    "  Stock[Stock every 15 min]",
+    "  Shop[Shop copy]",
+    "  Visits --> Views",
+    "  Views --> Shop",
+    "  Stock --> Shop",
+    "  Shop --> Orders"
+  ],
+  "requirements": {
+    "functional": [
+      "Publish a product launch to 22 country sites in 17 languages, with local exceptions and review.",
+      "Let consumers search, see a price, pay and track an order in nine web shops.",
+      "Let about 1,900 dealers order at agreed prices, with the ERP as final authority.",
+      "Exchange stock, orders, shipments and credit notes with the ERP without losing or duplicating any.",
+      "Keep product facts consistent with the product information system."
+    ],
+    "nonFunctional": [
+      "The shop keeps selling during ERP maintenance.",
+      "A wrong price or withdrawn page disappears within a known, tested number of minutes.",
+      "Oversell is prevented by default; silent integration failure surfaces within one working day.",
+      "An urgent security patch can go live within three days, launch or not.",
+      "Customizations survive, or are knowingly dropped in, a change of Commerce service model.",
+      "Contract limits (content and catalog requests) are monitored like capacity."
+    ]
+  },
+  "capacity": [
+    {
+      "label": "Sites and languages",
+      "value": "22 sites, 17 languages",
+      "note": "Nine with a web shop, plus one dealer portal"
+    },
+    {
+      "label": "Launch-day visits",
+      "value": "41,300",
+      "note": "Scenario figure for the web shops"
+    },
+    {
+      "label": "Page views",
+      "value": "~330,000 / day",
+      "note": "41,300 x 8 pages (assumed); ~14/s if 15% fall in the peak hour"
+    },
+    {
+      "label": "Orders",
+      "value": "up to 15,000 / day",
+      "note": "Dealers included; ~0.8/s if 20% fall in the peak hour"
+    },
+    {
+      "label": "Stock runs",
+      "value": "96 / day",
+      "note": "Every 15 min; 400 changed articles each (assumed) is ~38,000 items a day"
+    },
+    {
+      "label": "Live ERP pricing of a list",
+      "value": "~12 s",
+      "note": "24 articles x 0.5 s, one at a time: why list prices are copied"
+    },
+    {
+      "label": "Tax calls per checkout",
+      "value": "up to 3",
+      "note": "Three recalculations x 1 s = 3 s of waiting"
+    },
+    {
+      "label": "Storefront allowance",
+      "value": "2M content, 10M catalog requests / month",
+      "note": "Documented starting amount on the Cloud Service; launch day alone uses ~16% of the content requests"
+    },
+    {
+      "label": "Queue consumer",
+      "value": "10,000 messages per start",
+      "note": "Default, restarted by a job that runs every minute"
+    }
+  ],
+  "api": [
+    {
+      "method": "POST",
+      "path": "/graphql  (placeOrder)",
+      "description": "Turn an active cart into an order; checks address, delivery, payment and stock.",
+      "request": "{ cart_id }",
+      "response": "{ order number } or an error code the page must translate"
+    },
+    {
+      "method": "POST",
+      "path": "{checkout-app}/price",
+      "description": "Commerce webhook asking for agreed prices. Signed, 2 s hard limit.",
+      "request": "{ cart lines with line_key, customer group, currency }",
+      "response": "{ op: success } or { op: replace, path, value } or { op: exception, message }"
+    },
+    {
+      "method": "POST",
+      "path": "/rest/async/bulk/V1/inventory/source-items",
+      "description": "Send full stock figures, many items in one request.",
+      "request": "[ { sku, source_code, quantity, status } ]",
+      "response": "{ bulk_uuid, request_items: [ { id, status: accepted } ] }"
+    },
+    {
+      "method": "GET",
+      "path": "/rest/V1/bulk/{bulk_uuid}/status",
+      "description": "Ask what became of each item.",
+      "request": "(bulk_uuid in path)",
+      "response": "per item: 1 complete, 2 retriable, 3 needs a change, 4 open, 5 rejected"
+    },
+    {
+      "method": "GET",
+      "path": "/rest/V1/orders?searchCriteria...",
+      "description": "Orders without an ERP number: ext_order_id is null and created after the go-live date.",
+      "request": "(search criteria, page size)",
+      "response": "{ items, total_count } - compare the count with what you received"
+    },
+    {
+      "method": "GET",
+      "path": "/graphql/execute.json/{site}/care-note;machine={id}",
+      "description": "Persisted query for a structured care instruction.",
+      "request": "(name and parameter in path)",
+      "response": "{ title, filter_interval_weeks, safety_note }"
+    }
+  ],
+  "dataModel": [
+    {
+      "name": "record_ownership",
+      "note": "The design's most important table: who is right about what.",
+      "fields": [
+        {
+          "name": "record",
+          "type": "varchar PK"
+        },
+        {
+          "name": "owner_system",
+          "type": "varchar"
+        },
+        {
+          "name": "direction",
+          "type": "varchar"
+        },
+        {
+          "name": "shared_key",
+          "type": "varchar"
+        },
+        {
+          "name": "comparison",
+          "type": "varchar"
+        }
+      ]
+    },
+    {
+      "name": "stock_message",
+      "note": "Adapter ledger for stock, one row per article and send.",
+      "fields": [
+        {
+          "name": "sku",
+          "type": "varchar"
+        },
+        {
+          "name": "counted_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "quantity",
+          "type": "int"
+        },
+        {
+          "name": "bulk_uuid",
+          "type": "uuid"
+        },
+        {
+          "name": "position",
+          "type": "int"
+        },
+        {
+          "name": "result_code",
+          "type": "int"
+        }
+      ]
+    },
+    {
+      "name": "order_handover",
+      "note": "One row per shop order; the shop order number is unique in the ERP too.",
+      "fields": [
+        {
+          "name": "shop_order_no",
+          "type": "varchar PK"
+        },
+        {
+          "name": "content_hash",
+          "type": "varchar"
+        },
+        {
+          "name": "erp_order_no",
+          "type": "varchar"
+        },
+        {
+          "name": "state",
+          "type": "varchar"
+        },
+        {
+          "name": "first_sent_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "stock_reservation",
+      "note": "Append-only promises kept by Commerce.",
+      "fields": [
+        {
+          "name": "reservation_id",
+          "type": "bigint PK"
+        },
+        {
+          "name": "order_no",
+          "type": "varchar"
+        },
+        {
+          "name": "sku",
+          "type": "varchar"
+        },
+        {
+          "name": "quantity",
+          "type": "int"
+        },
+        {
+          "name": "event",
+          "type": "varchar"
+        }
+      ]
+    },
+    {
+      "name": "departure",
+      "note": "Every difference from the standard product.",
+      "fields": [
+        {
+          "name": "departure_id",
+          "type": "int PK"
+        },
+        {
+          "name": "ruling",
+          "type": "varchar"
+        },
+        {
+          "name": "owner",
+          "type": "varchar"
+        },
+        {
+          "name": "yearly_cost",
+          "type": "decimal"
+        },
+        {
+          "name": "test",
+          "type": "varchar"
+        },
+        {
+          "name": "end_date",
+          "type": "date"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "naive",
+      "title": "1. Naive: One Shop That Does Everything (the baseline)",
+      "description": [
+        "Put everything into one Adobe Commerce installation. Pages come from the theme inside the shop, editors type country texts into it, in-process modules add the missing features, and whenever a page needs stock or a dealer price the shop asks the ERP live.",
+        "For one country and a handful of products this is a sound design: one system to run, no copies to fall out of step, and no data to reconcile.",
+        "It breaks for reasons that have little to do with traffic. A list of 24 products that asks the ERP for each price at about half a second per call takes 12 seconds. ERP maintenance closes the shop. Every added module must be tested before a security patch can go live. And 22 countries in 17 languages need rollout and translation that a shop theme does not offer.",
+        "So the baseline fails on coupling, not on queries per second. Each later step removes one coupling and pays for it with a copy, a contract or a limit that somebody has to own."
+      ],
+      "view": {
+        "nodes": [
+          "Shopper",
+          "Editor",
+          "Commerce",
+          "Modules",
+          "CommerceDB",
+          "ERP"
+        ],
+        "links": [
+          "shop-commerce",
+          "commerce-db",
+          "commerce-mod",
+          {
+            "from": "Editor",
+            "to": "Commerce",
+            "label": "type country texts"
+          },
+          {
+            "from": "Commerce",
+            "to": "ERP",
+            "label": "live stock and price"
+          }
+        ],
+        "caption": "One Commerce installation renders pages, holds editorial text, runs all custom code and calls the ERP live for stock and prices.",
+        "highlight": [
+          "Commerce",
+          "Modules"
+        ]
+      },
+      "decisionPrompt": "What stops working first when the ERP is closed for maintenance on launch morning?",
+      "whyNow": [
+        "Starting from one system makes every later split earn its place."
+      ],
+      "concepts": [
+        {
+          "term": "Temporal coupling",
+          "definition": "Two systems are temporally coupled when one cannot do its work unless the other answers at that moment.",
+          "whyItMatters": "It multiplies outages: the shop is only as available as the ERP behind every page.",
+          "example": "A product list that needs 24 live ERP answers before it renders."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "One system vs. separate systems of record",
+          "description": "One installation has nothing to reconcile, but it puts editorial, commercial and logistics change into the same release and the same outage.",
+          "chosen": "Split by who can check the fact: content in AEM, selling in Commerce, stock and invoices in the ERP."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Sizing this system by page views alone.",
+          "why": "41,300 visits on launch day is modest load. The expensive failures are wrong prices, oversold stock and unpatched code.",
+          "instead": "Size traffic quickly, then spend the time on ownership, copies and failure paths."
+        }
+      ],
+      "recap": {
+        "before": "Nothing.",
+        "after": "One shop sells in one country.",
+        "newRisk": "Every feature, page and ERP outage shares one fate."
+      },
+      "aiVisual": "assets/generated/ai-visuals/steps/01-naive.jpg"
+    },
+    {
+      "id": "service-model",
+      "title": "2. Choose the Service Model Before the Design",
+      "description": [
+        "Adobe sells Commerce in forms that differ in one decisive respect: where your code may run. On cloud infrastructure (PaaS) Adobe runs the machines, you install the patches, and modules run inside the shop. As a Cloud Service (SaaS) Adobe updates the shop for everyone, which works because no customer code runs inside it.",
+        "That choice decides which extension mechanisms exist at all, so it comes before any component design. Classify every existing or wanted module with the four choices: adopt the standard, configure it, extend it at a documented point, or build beside it.",
+        "Then ask of each module whether it has a successor outside the shop. 'Not found' is a permitted answer and the most useful one: a needed function without a successor decides the matter for now.",
+        "This design runs on PaaS but adds new logic out of process, so a later move to the Cloud Service does not force a second rewrite."
+      ],
+      "options": [
+        {
+          "name": "PaaS, with new logic built outside (default)",
+          "description": "Keep Commerce on cloud infrastructure, freeze in-process growth, and put new integrations in App Builder or in services of your own.",
+          "pros": [
+            "Existing modules keep working while they are replaced one at a time.",
+            "New code survives a later move to the Cloud Service.",
+            "The company chooses the evening on which a change goes live."
+          ],
+          "cons": [
+            "The company still installs every security patch and must staff it.",
+            "Supported versions have end dates: on cloud infrastructure Adobe may suspend shops on 2.4.6 and 2.4.7 from 1 June 2028.",
+            "Two styles of extension exist side by side during the transition."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "Commerce",
+              "Modules",
+              "CommerceDB",
+              "CheckoutApp",
+              "ERP"
+            ],
+            "links": [
+              "shop-commerce",
+              "commerce-db",
+              "commerce-mod",
+              "commerce-app",
+              "app-erp"
+            ],
+            "caption": "Modules that already exist stay inside Commerce; new price and tax logic runs outside and is called by webhook.",
+            "highlight": [
+              "CheckoutApp",
+              "Modules"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-service-model-opt1.jpg"
+        },
+        {
+          "name": "Commerce as a Cloud Service",
+          "description": "Adobe runs and updates the shop; all customization is out of process.",
+          "pros": [
+            "No upgrade projects and no patch evenings.",
+            "Extension points are explicit contracts.",
+            "Adobe's Edge Delivery storefront is included."
+          ],
+          "cons": [
+            "No in-process module runs, so each needs a successor or is dropped.",
+            "The Luma theme is not supported; the storefront is rebuilt.",
+            "Tables owned by third-party modules are not part of the standard migration."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "Commerce",
+              "CommerceDB",
+              "CheckoutApp",
+              "ERP"
+            ],
+            "links": [
+              "shop-commerce",
+              "commerce-db",
+              "commerce-app",
+              "app-erp"
+            ],
+            "caption": "No modules inside the shop: every customization is an app behind a webhook or an event.",
+            "highlight": [
+              "Commerce",
+              "CheckoutApp"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-service-model-opt2.jpg"
+        },
+        {
+          "name": "Open source or on premises",
+          "description": "Run the PHP product on servers you control.",
+          "pros": [
+            "Maximum freedom over code, data and release dates.",
+            "No licence for Magento Open Source."
+          ],
+          "cons": [
+            "Servers, patches, search, queue and backups are all yours.",
+            "Nobody forces an upgrade, which is the risk: Adobe's October 2026 repair needed paid keys for 2.4.6 and older."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "Commerce",
+              "Modules",
+              "CommerceDB",
+              "ERP"
+            ],
+            "links": [
+              "shop-commerce",
+              "commerce-db",
+              "commerce-mod",
+              {
+                "from": "Commerce",
+                "to": "ERP",
+                "label": "own integration code"
+              }
+            ],
+            "caption": "The whole stack, machines included, is operated by the company.",
+            "highlight": [
+              "Commerce",
+              "Modules"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-service-model-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "Which of your customizations would have no home if Adobe ran the shop?",
+      "whyNow": [
+        "Extension points, patch duty and storefront options all follow from this one choice."
+      ],
+      "concepts": [
+        {
+          "term": "Service model",
+          "definition": "The form in which a product is delivered: run by you, run for you, or run and updated by the vendor.",
+          "whyItMatters": "It decides who patches and where custom code may live.",
+          "example": "'We are in the cloud' does not say who installs tonight's repair."
+        },
+        {
+          "term": "Departure register",
+          "definition": "A list of every way the installation differs from the standard product, each with an owner, yearly cost, test and end date.",
+          "whyItMatters": "Customization cost recurs every year and again at the next migration.",
+          "example": "148 departures: 61 adopt, 38 configure, 29 extend, 20 build beside."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Freedom to change vs. freedom from upgrades",
+          "description": "A vendor can update every customer at once only if no customer code runs inside the product.",
+          "chosen": "PaaS for now, with no new in-process modules, and a yearly review of the module list."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Comparing hosting prices first.",
+          "why": "Hosting is the small difference; the module list and the patch rota decide.",
+          "instead": "Write two lists: every module with its successor, and every person who can install a repair within three days."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "Patch speed is limited by module testing, not by deployment.",
+          "mitigation": "Automate about ten journeys a customer must be able to complete plus known-result test orders, and release urgent patches once those pass."
+        }
+      ],
+      "recap": {
+        "before": "One shop with unlimited in-process code.",
+        "after": "Each customization has one of four rulings and a place to run.",
+        "newRisk": "Several systems now exist, and nobody has said which one is right."
+      },
+      "view": {
+        "nodes": [
+          "Shopper",
+          "Commerce",
+          "Modules",
+          "CommerceDB",
+          "CheckoutApp",
+          "ERP"
+        ],
+        "links": [
+          "shop-commerce",
+          "commerce-db",
+          "commerce-mod",
+          "commerce-app",
+          "app-erp"
+        ],
+        "caption": "Modules that already exist stay inside Commerce; new price and tax logic runs outside and is called by webhook.",
+        "highlight": [
+          "CheckoutApp",
+          "Modules"
+        ]
+      },
+      "probeLinks": [
+        "acc-feature-comparison",
+        "acc-shared-responsibility",
+        "acc-lifecycle"
+      ]
+    },
+    {
+      "id": "records",
+      "title": "3. Give Every Record One Owner",
+      "description": [
+        "Before drawing arrows, write down which system is right when two disagree. The PIM owns descriptions and measurements. The ERP owns stock, dealer terms, shipments, invoices and credit notes. Commerce owns consumer prices, carts and accounts. AEM owns pages and care instructions.",
+        "An order changes owner. Commerce owns it until the ERP answers with its own number; after that the ERP owns it and Commerce keeps a copy for the customer to look at.",
+        "Each field gets one direction. If product changes can flow both ways, a correction in the shop and one in the ERP will overwrite each other. Decide the direction, then close the other door by removing the connector's write permission.",
+        "Every record also needs a shared key that one system hands out: article number, shop order number with a shop code in front, dealer account number. Email addresses are good for finding a person and bad for saying who the person is."
+      ],
+      "view": {
+        "nodes": [
+          "PIM",
+          "ERP",
+          "Adapter",
+          "Queue",
+          "CommerceDB",
+          "Catalog",
+          "Author",
+          "Publish"
+        ],
+        "links": [
+          "db-catalog",
+          "pim-db",
+          "adapter-queue",
+          "queue-db",
+          "erp-adapter",
+          "adapter-erp",
+          {
+            "from": "Author",
+            "to": "Publish",
+            "label": "publish owned pages"
+          },
+          {
+            "from": "Catalog",
+            "to": "Publish",
+            "label": "teaser data"
+          }
+        ],
+        "caption": "Product facts flow from the PIM, stock from the ERP, pages from AEM. Commerce holds copies to sell from, and the index holds a copy of that copy.",
+        "highlight": [
+          "CommerceDB",
+          "ERP",
+          "PIM",
+          "Author"
+        ]
+      },
+      "decisionPrompt": "The shop says 3-year guarantee, the service desk says 5. Which system do you correct, and how do the copies learn?",
+      "whyNow": [
+        "A connector built before ownership is agreed encodes somebody's guess."
+      ],
+      "concepts": [
+        {
+          "term": "System of record",
+          "definition": "The one system in which a fact is created and corrected; all others hold copies.",
+          "whyItMatters": "Without it, integration only spreads disagreement faster.",
+          "example": "The PIM owns the power rating; Commerce, AEM and adverts copy it."
+        },
+        {
+          "term": "Selling attributes",
+          "definition": "The subset of product data a shop needs to sell, filter or compare.",
+          "whyItMatters": "Sending everything makes the shop a second PIM and multiplies index work.",
+          "example": "Send colour and voltage, not the packaging drawing number."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Copy vs. ask",
+          "description": "A copy is fast and survives an outage but can be stale; asking is fresh but adds latency and dependence.",
+          "chosen": "Copy what is the same for everyone (products, list prices, stock). Ask only for what exists for one customer, once per cart."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Switching on both directions of a ready-made connector.",
+          "why": "Adobe's starter kit describes flows both ways; with both on, two corrections can overwrite each other.",
+          "instead": "One direction per field, enforced by permissions, then tested by changing the value from the wrong side."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "The company buys a cookware maker whose shop runs on Magento Open Source and whose manager wants to keep it",
+          "detection": "Due-diligence reports and two different order-number formats in finance exports",
+          "attractor": "The business now sells under two brands that share finance but not a shop. Order 100234 can mean two different purchases.",
+          "business": "Consolidate finance without forcing one storefront.",
+          "residue": "Shop order numbers carry a shop code, ownership is defined per record instead of per product, and the adapter's contract is the record list, so a second shop joins through its own mapping.",
+          "components": [
+            "Commerce",
+            "CommerceDB",
+            "Adapter",
+            "AdapterDB",
+            "ERP"
+          ],
+          "group": "Organization"
+        }
+      ],
+      "recap": {
+        "before": "Several systems with overlapping facts.",
+        "after": "One owner, one direction and one key per record.",
+        "newRisk": "Country pages still have to reach 22 sites in 17 languages."
+      },
+      "probeLinks": [
+        "acc-indexing"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/03-records.jpg"
+    },
+    {
+      "id": "content",
+      "title": "4. Publish Content to 22 Countries",
+      "description": [
+        "Content moves in two halves. First the words change language: a corrected English master goes through a translation project, and the result waits in a draft 'launch' until a reviewer promotes it into the language master. Then the text changes place: a rollout carries the language master to each connected country page.",
+        "A correction can therefore wait in five places: the English master, the translator, the launch, the language master, or the unpublished country page. And a country that cut inheritance on a paragraph is on none of them. The rollout passes it by without an error.",
+        "Delivery adds caches. On the AEM Cloud Service publishing clears the dispatcher but not Adobe's CDN, which keeps a page for five minutes by default. Launch pages therefore go out well before the hour.",
+        "Facts needed by more than one channel are not page text. Keep the filter interval once as a content fragment with named fields and let the page, the shop and the service desk read it through a persisted query."
+      ],
+      "options": [
+        {
+          "name": "AEM Cloud Service publish tier (default)",
+          "description": "Author pages in AEM, roll out through Multi Site Manager, render on publish servers that Adobe scales.",
+          "pros": [
+            "Inheritance, translation workflow and server-side components for 22 sites.",
+            "Dealer finders and logged-in pages have a place to run.",
+            "Adobe installs product updates."
+          ],
+          "cons": [
+            "Blocks of Java and templates to maintain.",
+            "Content requests are metered by contract.",
+            "Cut inheritances must be tracked by people."
+          ],
+          "view": {
+            "nodes": [
+              "Editor",
+              "Author",
+              "MSM",
+              "Publish",
+              "CDN",
+              "Shopper"
+            ],
+            "links": [
+              "shop-cdn",
+              "cdn-publish",
+              "editor-author",
+              "author-msm",
+              "msm-publish"
+            ],
+            "caption": "Editors change a master; translation and rollout carry it to country pages; the CDN serves them.",
+            "highlight": [
+              "MSM",
+              "Publish"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-content-opt1.jpg"
+        },
+        {
+          "name": "Edge Delivery Services",
+          "description": "Adobe serves pages from stored content and block code; the browser finishes them.",
+          "pros": [
+            "Fast, simple delivery for public pages that are the same for everybody.",
+            "A preview address per branch makes front-end review easy.",
+            "No server to patch."
+          ],
+          "cons": [
+            "Runs none of your server code; anything personal or calculated needs a separate service.",
+            "Merging one block changes every page that uses it at once.",
+            "Blocks still cost upkeep as browsers change."
+          ],
+          "view": {
+            "nodes": [
+              "Editor",
+              "Author",
+              "EDS",
+              "CDN",
+              "Shopper"
+            ],
+            "links": [
+              "shop-cdn",
+              "cdn-eds",
+              "editor-author",
+              "author-eds"
+            ],
+            "caption": "Content and block code are stored separately and meet in the visitor's browser.",
+            "highlight": [
+              "EDS"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-content-opt2.jpg"
+        }
+      ],
+      "decisionPrompt": "A safety sentence was corrected in English at 09:00. How do you prove the Austrian visitor reads it?",
+      "whyNow": [
+        "Ownership is settled, so content can be fanned out without creating new owners."
+      ],
+      "concepts": [
+        {
+          "term": "Live copy",
+          "definition": "A country page that stays connected to its source and receives changes by rollout.",
+          "whyItMatters": "It makes one correction reach many sites, except where someone cut the connection.",
+          "example": "Austria cancels inheritance for a phone number and misses the June correction."
+        },
+        {
+          "term": "Persisted query",
+          "definition": "A named, published GraphQL question stored on the AEM side.",
+          "whyItMatters": "Clients depend on a name, responses are cacheable, and the query must itself be published before launch.",
+          "example": "GET /graphql/execute.json/averdine/care-note;machine=brio-2"
+        },
+        {
+          "term": "Push invalidation",
+          "definition": "Telling a CDN that a page has changed instead of waiting for its lifetime to end.",
+          "whyItMatters": "It separates a cheap long cache life from an urgent takedown.",
+          "example": "A legal takedown cannot wait for expiry."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Cache lifetime vs. correction time",
+          "description": "Long lifetimes absorb traffic but keep a wrong price alive.",
+          "chosen": "Set lifetime per content kind, publish launch pages the day before, and keep a tested purge for prices and legal takedowns."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Believing 'rolled out' means 'visible'.",
+          "why": "As documented, the standard rollout updates the country page on the author side; somebody still has to publish it.",
+          "instead": "Name who publishes in each country and check from a visitor's browser."
+        },
+        {
+          "trap": "Publishing the fragment but not its model or query.",
+          "why": "Everything works in test, and on launch day the shop receives nothing.",
+          "instead": "Put model, fragment and query on the launch checklist."
+        }
+      ],
+      "flows": [
+        {
+          "name": "A correction reaches Austria",
+          "note": "Five waiting places, each with a person who can wake it.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Editor",
+                "label": "Editors & Translators"
+              },
+              {
+                "id": "Author",
+                "label": "AEM Author"
+              },
+              {
+                "id": "MSM",
+                "label": "Language Masters & Live Copies"
+              },
+              {
+                "id": "Publish",
+                "label": "AEM Publish + Dispatcher"
+              },
+              {
+                "id": "CDN",
+                "label": "Adobe CDN"
+              },
+              {
+                "id": "Shopper",
+                "label": "Shopper / Dealer Browser"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Editor",
+                "to": "Author",
+                "arrow": "->>",
+                "label": "correct English master"
+              },
+              {
+                "from": "Author",
+                "to": "MSM",
+                "arrow": "->>",
+                "label": "translation project"
+              },
+              {
+                "from": "MSM",
+                "to": "Editor",
+                "arrow": "-->>",
+                "label": "draft launch awaits review"
+              },
+              {
+                "from": "Editor",
+                "to": "MSM",
+                "arrow": "->>",
+                "label": "promote to German master, roll out"
+              },
+              {
+                "type": "alt",
+                "label": "inheritance intact",
+                "messages": [
+                  {
+                    "from": "MSM",
+                    "to": "Publish",
+                    "arrow": "->>",
+                    "label": "publish Austrian page"
+                  },
+                  {
+                    "from": "Publish",
+                    "to": "CDN",
+                    "arrow": "->>",
+                    "label": "fresh page after old copy expires"
+                  },
+                  {
+                    "from": "CDN",
+                    "to": "Shopper",
+                    "arrow": "-->>",
+                    "label": "corrected text"
+                  }
+                ],
+                "else": {
+                  "label": "inheritance was cut",
+                  "messages": [
+                    {
+                      "from": "MSM",
+                      "to": "Editor",
+                      "arrow": "-->>",
+                      "label": "no error, paragraph skipped"
+                    },
+                    {
+                      "from": "Editor",
+                      "to": "MSM",
+                      "arrow": "->>",
+                      "label": "check exception list, restore, synchronize"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "MSM"
+          ]
+        }
+      ],
+      "recap": {
+        "before": "One set of pages typed into a shop.",
+        "after": "One master per language feeds country sites with known delays.",
+        "newRisk": "Pages are fast, but prices and carts come from a different system."
+      },
+      "view": {
+        "nodes": [
+          "Editor",
+          "Author",
+          "MSM",
+          "Publish",
+          "CDN",
+          "Shopper"
+        ],
+        "links": [
+          "shop-cdn",
+          "cdn-publish",
+          "editor-author",
+          "author-msm",
+          "msm-publish"
+        ],
+        "caption": "Editors change a master; translation and rollout carry it to country pages; the CDN serves them.",
+        "highlight": [
+          "MSM",
+          "Publish"
+        ]
+      },
+      "probeLinks": [
+        "aem-architecture",
+        "aem-caching",
+        "aem-live-copy",
+        "aem-live-architecture"
+      ]
+    },
+    {
+      "id": "storefront",
+      "title": "5. Compose the Storefront from Content and Commerce",
+      "description": [
+        "The product page now needs words from AEM and a price from Commerce. Where they meet decides what can fail separately and what must be rebuilt when the back end moves.",
+        "In Adobe's storefront on Edge Delivery, the page arrives with words and named blocks. The browser starts finished parts, called drop-ins, which ask a catalog service for product and price and the Commerce core for cart and checkout. Two addresses, two jobs, two ways to fail.",
+        "That produces half-failures a theme hardly knows. With the catalog silent, the frame stands with no price. With the core silent, the page looks splendid and the button does nothing. A monitor that asks 'does the page open?' says yes to both.",
+        "Crawlers that do not run scripts see only the frame, so title, description, image and price are prepared into the page as metadata. That is one more copy of the price, and it must be refreshed after every price change."
+      ],
+      "options": [
+        {
+          "name": "Edge Delivery storefront with drop-ins (default)",
+          "description": "Content pages from Edge Delivery, commerce functions from Adobe's prebuilt components.",
+          "pros": [
+            "Cart, checkout, account and B2B screens are delivered, not written.",
+            "Survives a move to Commerce as a Cloud Service.",
+            "Content and commerce deploy independently."
+          ],
+          "cons": [
+            "On PaaS the drop-ins need an extra Optimizer licence.",
+            "Adds a synchronized catalog copy.",
+            "Partial failures need their own monitoring and fallback text."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "CDN",
+              "EDS",
+              "Catalog",
+              "Commerce",
+              "CommerceDB"
+            ],
+            "links": [
+              "shop-cdn",
+              "cdn-eds",
+              "shop-catalog",
+              "shop-commerce",
+              "commerce-db",
+              "db-catalog"
+            ],
+            "caption": "The browser receives the frame from Edge Delivery, product data from the catalog service and cart functions from the Commerce core.",
+            "highlight": [
+              "EDS",
+              "Catalog"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-storefront-opt1.jpg"
+        },
+        {
+          "name": "Theme inside Commerce",
+          "description": "Luma or Hyvä templates rendered by the shop.",
+          "pros": [
+            "No copies and no extra licence; the shop knows price and stock.",
+            "One team, one deployment."
+          ],
+          "cons": [
+            "Left behind when the shop moves to the Cloud Service.",
+            "Editorial pages stay separate from AEM."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "Commerce",
+              "Modules",
+              "CommerceDB",
+              "Catalog"
+            ],
+            "links": [
+              "shop-catalog",
+              "shop-commerce",
+              "commerce-db",
+              "commerce-mod",
+              "db-catalog"
+            ],
+            "caption": "The shop's own server assembles and sends finished pages.",
+            "highlight": [
+              "Commerce"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-storefront-opt2.jpg"
+        },
+        {
+          "name": "Own front end over GraphQL",
+          "description": "A custom application calls Commerce and AEM APIs.",
+          "pros": [
+            "Full control of experience across web, app and showroom.",
+            "Design and skills survive a back-end replacement."
+          ],
+          "cons": [
+            "The company writes and maintains every error path, including checkout.",
+            "API addresses and catalog queries still change when the back end moves."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "Publish",
+              "CDN",
+              "Catalog",
+              "Commerce",
+              "CommerceDB"
+            ],
+            "links": [
+              "shop-cdn",
+              "cdn-publish",
+              "shop-catalog",
+              "shop-commerce",
+              "commerce-db",
+              "db-catalog"
+            ],
+            "caption": "A custom client combines AEM content with Commerce GraphQL, and owns every screen.",
+            "highlight": [
+              "Commerce",
+              "Catalog"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-storefront-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "The product page returns 200 but shows no price. Which system failed, and who is alerted?",
+      "whyNow": [
+        "Content delivery and the shop are separate now, so the seam needs a design."
+      ],
+      "concepts": [
+        {
+          "term": "Drop-in component",
+          "definition": "A finished storefront part, such as cart or checkout, configured through tokens and slots.",
+          "whyItMatters": "It moves the hardest error paths to the vendor while the page stays yours.",
+          "example": "A slot in the cart adds 'filters for this machine are missing'."
+        },
+        {
+          "term": "Partial availability",
+          "definition": "Part of a page works while another part is down.",
+          "whyItMatters": "Uptime checks on the HTML miss it.",
+          "example": "The product story loads, the price area stays empty."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Independence vs. whole-page consistency",
+          "description": "Separate origins let content survive a shop outage, but the user may see half a page.",
+          "chosen": "Accept partial pages, show an explicit 'price unavailable' state, and monitor for a price and a successful cart add."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Putting a secret into storefront configuration.",
+          "why": "Every visitor's browser loads that file.",
+          "instead": "Keep secrets in an App Builder app or a service behind the core."
+        },
+        {
+          "trap": "Commissioning a new theme a year before the back end moves.",
+          "why": "Templates do not survive the move, so the cost is spread over twelve months.",
+          "instead": "Spend first on photographs, texts and written screen rules, which do survive."
+        }
+      ],
+      "flows": [
+        {
+          "name": "A product page finishes itself",
+          "note": "Content, catalog and core fail independently.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Shopper",
+                "label": "Shopper / Dealer Browser"
+              },
+              {
+                "id": "CDN",
+                "label": "Adobe CDN"
+              },
+              {
+                "id": "EDS",
+                "label": "Edge Delivery Services"
+              },
+              {
+                "id": "Catalog",
+                "label": "Catalog & Search Index"
+              },
+              {
+                "id": "Commerce",
+                "label": "Adobe Commerce Core"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Shopper",
+                "to": "CDN",
+                "arrow": "->>",
+                "label": "GET product page"
+              },
+              {
+                "from": "CDN",
+                "to": "EDS",
+                "arrow": "->>",
+                "label": "on miss"
+              },
+              {
+                "from": "EDS",
+                "to": "CDN",
+                "arrow": "-->>",
+                "label": "words, blocks, prepared metadata"
+              },
+              {
+                "from": "CDN",
+                "to": "Shopper",
+                "arrow": "-->>",
+                "label": "page frame"
+              },
+              {
+                "from": "Shopper",
+                "to": "Catalog",
+                "arrow": "->>",
+                "label": "product and price"
+              },
+              {
+                "type": "alt",
+                "label": "catalog answers",
+                "messages": [
+                  {
+                    "from": "Catalog",
+                    "to": "Shopper",
+                    "arrow": "-->>",
+                    "label": "price and options"
+                  },
+                  {
+                    "from": "Shopper",
+                    "to": "Commerce",
+                    "arrow": "->>",
+                    "label": "add to cart"
+                  },
+                  {
+                    "from": "Commerce",
+                    "to": "Shopper",
+                    "arrow": "-->>",
+                    "label": "cart total"
+                  }
+                ],
+                "else": {
+                  "label": "catalog silent",
+                  "messages": [
+                    {
+                      "from": "Shopper",
+                      "to": "Shopper",
+                      "arrow": "->>",
+                      "label": "show price-unavailable state"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Catalog",
+            "EDS"
+          ]
+        }
+      ],
+      "recap": {
+        "before": "Pages and shop in separate worlds.",
+        "after": "One page composed from content, catalog and core.",
+        "newRisk": "The cart still has to ask others for price, tax and payment while a buyer waits."
+      },
+      "view": {
+        "nodes": [
+          "Shopper",
+          "CDN",
+          "EDS",
+          "Catalog",
+          "Commerce",
+          "CommerceDB"
+        ],
+        "links": [
+          "shop-cdn",
+          "cdn-eds",
+          "shop-catalog",
+          "shop-commerce",
+          "commerce-db",
+          "db-catalog"
+        ],
+        "caption": "The browser receives the frame from Edge Delivery, product data from the catalog service and cart functions from the Commerce core.",
+        "highlight": [
+          "EDS",
+          "Catalog"
+        ]
+      },
+      "probeLinks": [
+        "storefront-page",
+        "aem-live-architecture"
+      ]
+    },
+    {
+      "id": "checkout",
+      "title": "6. Spend the Checkout Minute Carefully",
+      "description": [
+        "The cart is recalculated at each step: items, address, delivery method. A tax program that needs one second may be asked three times, and then it costs three seconds that nobody approved. Count calls before setting any time limit.",
+        "For each outside call decide one thing: does the buyer need the answer, or do you? Price, tax and a feasible delivery stay synchronous. Fraud scoring, loyalty points and the final tax record follow after the order is placed.",
+        "Commerce webhooks have no time limit by default and are required by default. An unanswered question can therefore hold the cart for ever. Every webhook gets a soft limit, a hard limit and a written rule for silence.",
+        "Agreed dealer prices come from the ERP once per cart. The app answers 'nothing changes' at once for everyone without a contract, gives the ERP about 1.5 seconds within the shop's 2-second limit, and records whether the ERP spoke or was silent. Commerce then applies discount and tax to the returned price.",
+        "The payment provider's field holds the card number. The shop keeps a token and, because goods ship later, reserves the money instead of capturing it."
+      ],
+      "view": {
+        "nodes": [
+          "Shopper",
+          "Commerce",
+          "CommerceDB",
+          "CheckoutApp",
+          "ERP",
+          "Tax",
+          "PSP"
+        ],
+        "links": [
+          "shop-commerce",
+          "commerce-db",
+          "commerce-app",
+          "app-erp",
+          "app-tax",
+          "commerce-psp"
+        ],
+        "caption": "During checkout Commerce calls one app, which asks the ERP for contract prices and the tax service for an estimate, each within a limit.",
+        "highlight": [
+          "CheckoutApp",
+          "PSP"
+        ]
+      },
+      "decisionPrompt": "The ERP does not answer within 1.5 seconds. Does the dealer see list price, an error, or a wait?",
+      "whyNow": [
+        "The storefront can show a cart; now the cart must become a correct order."
+      ],
+      "concepts": [
+        {
+          "term": "Synchronous budget",
+          "definition": "The total waiting time a user-facing step may spend on outside calls, counted across repeats.",
+          "whyItMatters": "Individually reasonable calls add up.",
+          "example": "3 recalculations x 1 s tax call = 3 s."
+        },
+        {
+          "term": "Fail-closed vs. fail-open",
+          "definition": "Whether silence from a dependency blocks the action or lets it go on with a default.",
+          "whyItMatters": "The right answer differs per question, so somebody in the business must choose.",
+          "example": "Gift code: refuse. Dealer price: use list price and mark it, because the ERP prices the order again."
+        },
+        {
+          "term": "Authorize, then capture",
+          "definition": "Reserve money at order time and collect it when goods leave.",
+          "whyItMatters": "A same-day cancellation needs no refund.",
+          "example": "Captured at once, the same change of mind needs a clerk and a credit note."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Exact dealer price vs. an open checkout",
+          "description": "Blocking on the ERP guarantees the contract price but stops sales in an ERP outage.",
+          "chosen": "Fall back to list price after the limit, mark the cart, and let the ERP's own pricing of the order be final."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Returning 'success' when the app did not understand the question.",
+          "why": "To Commerce, success means yes.",
+          "instead": "Agree one sample yes and one sample no, and answer 'exception' to anything unrecognized or unsigned."
+        },
+        {
+          "trap": "Caching the answer to a one-time code.",
+          "why": "A remembered yes is a yes given twice.",
+          "instead": "Leave the response lifetime unset for single-use checks."
+        }
+      ],
+      "flows": [
+        {
+          "name": "A dealer cart asks for its price",
+          "note": "Nothing-changes is the fast path; silence is recorded, not hidden.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Shopper",
+                "label": "Shopper / Dealer Browser"
+              },
+              {
+                "id": "Commerce",
+                "label": "Adobe Commerce Core"
+              },
+              {
+                "id": "CheckoutApp",
+                "label": "Checkout App (App Builder)"
+              },
+              {
+                "id": "ERP",
+                "label": "ERP (SAP S/4HANA)"
+              },
+              {
+                "id": "PSP",
+                "label": "Payment Provider"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Shopper",
+                "to": "Commerce",
+                "arrow": "->>",
+                "label": "add 20 blenders"
+              },
+              {
+                "from": "Commerce",
+                "to": "CheckoutApp",
+                "arrow": "->>",
+                "label": "webhook with cart and customer group"
+              },
+              {
+                "type": "alt",
+                "label": "no contract",
+                "messages": [
+                  {
+                    "from": "CheckoutApp",
+                    "to": "Commerce",
+                    "arrow": "-->>",
+                    "label": "success, nothing changes"
+                  }
+                ],
+                "else": {
+                  "label": "contract dealer",
+                  "messages": [
+                    {
+                      "from": "CheckoutApp",
+                      "to": "ERP",
+                      "arrow": "->>",
+                      "label": "price whole cart, 1.5 s limit"
+                    },
+                    {
+                      "from": "ERP",
+                      "to": "CheckoutApp",
+                      "arrow": "-->>",
+                      "label": "79.80, or silence"
+                    },
+                    {
+                      "from": "CheckoutApp",
+                      "to": "Commerce",
+                      "arrow": "-->>",
+                      "label": "replace price, or keep list price and mark"
+                    }
+                  ]
+                }
+              },
+              {
+                "from": "Shopper",
+                "to": "Commerce",
+                "arrow": "->>",
+                "label": "place order"
+              },
+              {
+                "from": "Commerce",
+                "to": "PSP",
+                "arrow": "->>",
+                "label": "authorize token"
+              },
+              {
+                "from": "PSP",
+                "to": "Commerce",
+                "arrow": "-->>",
+                "label": "reserved"
+              },
+              {
+                "from": "Commerce",
+                "to": "Shopper",
+                "arrow": "-->>",
+                "label": "order number"
+              }
+            ]
+          },
+          "highlight": [
+            "CheckoutApp"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Tax service times out",
+          "expectedBehavior": "Checkout continues with the agreed default or stops with a clear message, as finance decided.",
+          "mitigation": "Hard limit, recorded fallback, and the final tax record produced later from the invoice."
+        },
+        {
+          "scenario": "Buyer's connection drops at the payment provider",
+          "expectedBehavior": "The order stays in Pending Payment, neither lost nor confirmed.",
+          "mitigation": "Query the provider, and give one person the duty to empty that status daily."
+        }
+      ],
+      "recap": {
+        "before": "A cart that could only show list prices.",
+        "after": "Correct totals within a bounded wait.",
+        "newRisk": "The order exists in Commerce, and the warehouse works from the ERP."
+      },
+      "probeLinks": [
+        "acc-checkout-tutorial",
+        "acc-webhook-responses",
+        "acc-webhook-schema"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/06-checkout.jpg"
+    },
+    {
+      "id": "erp-join",
+      "title": "7. Join Commerce and the ERP Through One Adapter",
+      "description": [
+        "All traffic between shop and ERP goes through one adapter that knows the record list, both sign-ins and the fate of every message. Separate programs for stock, price and orders would each rebuild that memory.",
+        "Stock travels every 15 minutes, alone in its message, as a full figure with the time of its count. 'Now 57' can arrive twice without harm; 'three fewer' cannot. The ERP deducts what other channels promised but not open web orders, because Commerce already reserves those.",
+        "The bulk endpoint answers 'accepted' when items have reached a queue. An item can still be refused later, so the adapter stores the bulk id, reads the result of each item and sends refusals to a problem list. If the ERP's figure is lower than the shop's and the item is stuck, the article goes off sale.",
+        "Orders travel the other way under the shop's order number. The ERP enforces uniqueness on that number, so a retry after a lost answer finds the existing order. The ERP number written back onto the order marks the handover of ownership."
+      ],
+      "options": [
+        {
+          "name": "One adapter with its own ledger (default)",
+          "description": "A company-owned worker exchanges all records and remembers every request until it has read its result.",
+          "pros": [
+            "One place for ordering rules, retries and refusals.",
+            "Survives changes of Commerce service model.",
+            "Can explain any figure after the fact."
+          ],
+          "cons": [
+            "When it stands still, everything does; it needs an alarm and a standby.",
+            "It is company code to run for years."
+          ],
+          "view": {
+            "nodes": [
+              "ERP",
+              "Adapter",
+              "AdapterDB",
+              "Queue",
+              "Commerce",
+              "CommerceDB",
+              "Problems"
+            ],
+            "links": [
+              "commerce-db",
+              "adapter-queue",
+              "queue-db",
+              "adapter-commerce",
+              "adapter-ledger",
+              "erp-adapter",
+              "adapter-erp",
+              "adapter-problems"
+            ],
+            "caption": "The adapter sends stock through the bulk queue, reads results, and carries orders to the ERP under the shop's key.",
+            "highlight": [
+              "Adapter",
+              "AdapterDB",
+              "Problems"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/07-erp-join-opt1.jpg"
+        },
+        {
+          "name": "Vendor connector or starter kit",
+          "description": "Use ready-made integration code and configure it.",
+          "pros": [
+            "Quicker start; field mapping and sign-in exist.",
+            "Adobe's starter kit runs on App Builder."
+          ],
+          "cons": [
+            "Conflict rules, repeat detection and comparison remain yours.",
+            "The kit's ingestion webhook is unprotected until you add authentication."
+          ],
+          "view": {
+            "nodes": [
+              "ERP",
+              "CheckoutApp",
+              "Commerce",
+              "CommerceDB"
+            ],
+            "links": [
+              "commerce-db",
+              "commerce-app",
+              "app-erp",
+              {
+                "from": "ERP",
+                "to": "CheckoutApp",
+                "label": "ingestion webhook"
+              }
+            ],
+            "caption": "App Builder actions from a starter kit translate events between the ERP and Commerce.",
+            "highlight": [
+              "CheckoutApp"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/07-erp-join-opt2.jpg"
+        },
+        {
+          "name": "Live calls, no copies",
+          "description": "Commerce asks the ERP for stock and price whenever needed.",
+          "pros": [
+            "Nothing to reconcile.",
+            "Always current when the ERP answers."
+          ],
+          "cons": [
+            "300 to 900 ms or more per call, by one practitioner's account.",
+            "No ERP, no shop."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "Commerce",
+              "CommerceDB",
+              "ERP"
+            ],
+            "links": [
+              "shop-commerce",
+              "commerce-db",
+              {
+                "from": "Commerce",
+                "to": "ERP",
+                "label": "live query"
+              }
+            ],
+            "caption": "Every stock and price question becomes a live ERP call.",
+            "highlight": [
+              "Commerce",
+              "ERP"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/07-erp-join-opt3.jpg"
+        }
+      ],
+      "decisionPrompt": "The bulk API said 'accepted' for a zero stock figure. Can you still oversell?",
+      "whyNow": [
+        "Orders can be taken correctly; now both systems must agree that they exist."
+      ],
+      "concepts": [
+        {
+          "term": "Accepted is not applied",
+          "definition": "An asynchronous API confirms receipt, not effect.",
+          "whyItMatters": "Treating it as success hides item-level refusals.",
+          "example": "212 orders for an out-of-stock blender, behind a log full of 'accepted'."
+        },
+        {
+          "term": "Reservation log",
+          "definition": "Commerce appends -3 when three units are ordered and +3 when they ship, never editing a counter.",
+          "whyItMatters": "Salable stock = stored stock + sum of reservations, and a finished order must sum to zero.",
+          "example": "20 on the shelf, reservations -4, salable 16."
+        },
+        {
+          "term": "Idempotent handover",
+          "definition": "The receiver stores each shop order number once and returns the existing order on a repeat.",
+          "whyItMatters": "The sender may retry safely after a lost answer.",
+          "example": "Same key with different content is refused, not silently chosen between."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Oversell vs. undersell",
+          "description": "When a stock update is stuck, keep selling on an old figure or stop?",
+          "chosen": "Stop only when the ERP's figure is lower than the shop's. A false 'sold out' costs a sale; a false promise costs a customer."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Bundling slow-changing fields with stock.",
+          "why": "One refused delivery class took the stock figure down with it.",
+          "instead": "Stock travels alone."
+        },
+        {
+          "trap": "Running two queue consumers for speed without ordering rules.",
+          "why": "Two messages about one article can finish in the wrong order.",
+          "instead": "Allow one open message per article, and compare count times."
+        },
+        {
+          "trap": "Using Commerce's internal entity_id as the shared key.",
+          "why": "It looks like an order number and means something else.",
+          "instead": "Use the customer-visible increment_id, with a shop code."
+        }
+      ],
+      "flows": [
+        {
+          "name": "Stock update with item-level results",
+          "note": "The second question, 'what became of the items?', is the one that matters.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "ERP",
+                "label": "ERP (SAP S/4HANA)"
+              },
+              {
+                "id": "Adapter",
+                "label": "ERP Adapter"
+              },
+              {
+                "id": "AdapterDB",
+                "label": "Adapter Ledger"
+              },
+              {
+                "id": "Commerce",
+                "label": "Adobe Commerce Core"
+              },
+              {
+                "id": "Queue",
+                "label": "Commerce Message Queue"
+              },
+              {
+                "id": "Problems",
+                "label": "Problem List"
+              }
+            ],
+            "messages": [
+              {
+                "from": "ERP",
+                "to": "Adapter",
+                "arrow": "->>",
+                "label": "now 0, counted 10:15"
+              },
+              {
+                "from": "Adapter",
+                "to": "AdapterDB",
+                "arrow": "->>",
+                "label": "newer than last count, none open"
+              },
+              {
+                "from": "Adapter",
+                "to": "Queue",
+                "arrow": "->>",
+                "label": "bulk request"
+              },
+              {
+                "from": "Queue",
+                "to": "Adapter",
+                "arrow": "-->>",
+                "label": "accepted, bulk id"
+              },
+              {
+                "from": "Adapter",
+                "to": "AdapterDB",
+                "arrow": "->>",
+                "label": "store bulk id and positions"
+              },
+              {
+                "from": "Adapter",
+                "to": "Commerce",
+                "arrow": "->>",
+                "label": "GET bulk status"
+              },
+              {
+                "type": "alt",
+                "label": "item complete",
+                "messages": [
+                  {
+                    "from": "Commerce",
+                    "to": "Adapter",
+                    "arrow": "-->>",
+                    "label": "code 1"
+                  },
+                  {
+                    "from": "Adapter",
+                    "to": "AdapterDB",
+                    "arrow": "->>",
+                    "label": "done"
+                  }
+                ],
+                "else": {
+                  "label": "item refused",
+                  "messages": [
+                    {
+                      "from": "Commerce",
+                      "to": "Adapter",
+                      "arrow": "-->>",
+                      "label": "code 3"
+                    },
+                    {
+                      "from": "Adapter",
+                      "to": "Problems",
+                      "arrow": "->>",
+                      "label": "name the article and person"
+                    },
+                    {
+                      "from": "Adapter",
+                      "to": "Commerce",
+                      "arrow": "->>",
+                      "label": "take article off sale"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Adapter",
+            "Problems"
+          ]
+        },
+        {
+          "name": "Order handover with a lost answer",
+          "note": "The ERP, not the adapter, refuses the duplicate.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Commerce",
+                "label": "Adobe Commerce Core"
+              },
+              {
+                "id": "Adapter",
+                "label": "ERP Adapter"
+              },
+              {
+                "id": "ERP",
+                "label": "ERP (SAP S/4HANA)"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Adapter",
+                "to": "Commerce",
+                "arrow": "->>",
+                "label": "orders without ERP number"
+              },
+              {
+                "from": "Commerce",
+                "to": "Adapter",
+                "arrow": "-->>",
+                "label": "order IT-4711"
+              },
+              {
+                "from": "Adapter",
+                "to": "ERP",
+                "arrow": "->>",
+                "label": "create IT-4711"
+              },
+              {
+                "from": "ERP",
+                "to": "Adapter",
+                "arrow": "-->>",
+                "label": "answer lost"
+              },
+              {
+                "from": "Adapter",
+                "to": "ERP",
+                "arrow": "->>",
+                "label": "do you hold IT-4711?"
+              },
+              {
+                "from": "ERP",
+                "to": "Adapter",
+                "arrow": "-->>",
+                "label": "yes, ERP order 90017"
+              },
+              {
+                "from": "Adapter",
+                "to": "Commerce",
+                "arrow": "->>",
+                "label": "write 90017, ownership moves"
+              }
+            ]
+          },
+          "highlight": [
+            "Adapter",
+            "ERP"
+          ]
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A retail chain buys the last 260 blenders by telephone, through a channel the web shop never sees",
+          "detection": "Telephone order volume, and stock falling in the ERP without web orders",
+          "attractor": "The shelf is now sold by several channels at once. The shop's copy can be overtaken by a sale it has no record of.",
+          "business": "Keep web promises true while the largest customers buy outside the web.",
+          "residue": "The ERP sends availability net of non-web promises, stock travels alone with its count time, and a lower ERP figure that cannot be applied stops the sale.",
+          "components": [
+            "ERP",
+            "Adapter",
+            "Queue",
+            "CommerceDB"
+          ],
+          "group": "Customers"
+        }
+      ],
+      "recap": {
+        "before": "Two systems with separate truths.",
+        "after": "Stock and orders cross with keys, times and read results.",
+        "newRisk": "The adapter cannot notice a message it never received."
+      },
+      "view": {
+        "nodes": [
+          "ERP",
+          "Adapter",
+          "AdapterDB",
+          "Queue",
+          "Commerce",
+          "CommerceDB",
+          "Problems"
+        ],
+        "links": [
+          "commerce-db",
+          "adapter-queue",
+          "queue-db",
+          "adapter-commerce",
+          "adapter-ledger",
+          "erp-adapter",
+          "adapter-erp",
+          "adapter-problems"
+        ],
+        "caption": "The adapter sends stock through the bulk queue, reads results, and carries orders to the ERP under the shop's key.",
+        "highlight": [
+          "Adapter",
+          "AdapterDB",
+          "Problems"
+        ]
+      },
+      "probeLinks": [
+        "acc-bulk",
+        "acc-bulk-status",
+        "acc-reservations",
+        "acc-consumers"
+      ]
+    },
+    {
+      "id": "reconcile",
+      "title": "7a. Compare Both Sides Every Day",
+      "description": [
+        "Once a day a separate job reads the ERP and Commerce directly and lists stock and order differences that are still there an hour later. It uses neither the queue nor the adapter nor the adapter's ledger.",
+        "That independence is its whole value. If it used the adapter's own notes, it would be wrong exactly when the adapter is wrong.",
+        "The same idea covers the rest of the system: ten products checked each morning between PIM and search, finished orders whose reservations do not sum to zero, and refunds paid in the shop that the ERP has not booked."
+      ],
+      "parent": "erp-join",
+      "view": {
+        "nodes": [
+          "Recon",
+          "ERP",
+          "CommerceDB",
+          "Problems",
+          "Adapter",
+          "Queue"
+        ],
+        "links": [
+          "adapter-queue",
+          "queue-db",
+          "erp-adapter",
+          "adapter-problems",
+          "recon-erp",
+          "recon-db",
+          "recon-problems"
+        ],
+        "caption": "The comparison bypasses queue and adapter, so it can notice when either has fallen silent.",
+        "highlight": [
+          "Recon"
+        ]
+      },
+      "decisionPrompt": "Your adapter has been dead since midnight and raised no error. What tells you?",
+      "whyNow": [
+        "The join handles messages that arrive; something must catch those that never do."
+      ],
+      "concepts": [
+        {
+          "term": "Out-of-band reconciliation",
+          "definition": "Comparing two systems of record without using the integration that links them.",
+          "whyItMatters": "It detects silence, which no message-level check can.",
+          "example": "Salable in shop 40, ERP 0: listed at 07:00, whatever the logs say."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Comparison frequency vs. noise",
+          "description": "Comparing continuously reports differences that are merely in transit.",
+          "chosen": "Daily, and only differences that persist for an hour."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Correcting the number by hand in the Admin.",
+          "why": "It is right until the next ERP figure, and then the fault is harder to find.",
+          "instead": "Trace sent, stored, reserved and offered figures, and fix the first that is wrong."
+        }
+      ],
+      "recap": {
+        "before": "Errors visible only if a message failed.",
+        "after": "Silent loss surfaces within a day.",
+        "newRisk": "Everything works on a normal day. A launch is not one."
+      },
+      "probeLinks": [
+        "acc-reservations"
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/08-reconcile.jpg"
+    },
+    {
+      "id": "launch",
+      "title": "8. Rehearse the Launch: Limits, Freeze, Patch",
+      "description": [
+        "A launch uses every join on one morning, so its quality was decided months earlier. Work in order: pages published the day before or by 07:30, sale opens at 08:00, and the message send is checked against consent in the afternoon.",
+        "Freeze code and settings around the date, with one written exception. Attackers do not observe freezes, so a security patch may enter once the known-result test orders pass, and a named person decides.",
+        "Treat contract limits as capacity. At eight pages per visit, 41,300 visits are about 330,000 page views in a day. Against a plan of 2 million content requests a month, one launch day uses about a sixth.",
+        "Finally, ask what is on neither list. Keeping a company-owned CDN in front of AEM looked like a hosting detail. It dropped the user agent, known crawlers were counted as people, and a year's requests were gone in seven months."
+      ],
+      "options": [
+        {
+          "name": "Adobe's CDN only (default)",
+          "description": "Serve AEM and Edge Delivery through the included CDN.",
+          "pros": [
+            "Crawlers are recognized and excluded from metering.",
+            "One cache to clear and reason about."
+          ],
+          "cons": [
+            "Less control over edge logic and vendor choice."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "CDN",
+              "Publish",
+              "EDS",
+              "Commerce",
+              "Catalog",
+              "Queue",
+              "Obs"
+            ],
+            "links": [
+              "shop-cdn",
+              "cdn-publish",
+              "cdn-eds",
+              "shop-catalog",
+              "shop-commerce",
+              "obs-commerce",
+              "obs-queue",
+              "obs-cdn",
+              "obs-catalog"
+            ],
+            "caption": "Probes buy like a customer, while alarms watch the queue, index backlog and contract usage.",
+            "highlight": [
+              "Obs",
+              "CDN"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/09-launch-opt1.jpg"
+        },
+        {
+          "name": "Company CDN in front",
+          "description": "Keep an existing CDN ahead of Adobe's.",
+          "pros": [
+            "One edge policy and firewall for all properties.",
+            "Existing skills and contracts stay in use."
+          ],
+          "cons": [
+            "Two caches to clear, and Adobe approves it case by case after a load test.",
+            "Must forward the user agent, and requests it answers itself have to be reported to Adobe yearly."
+          ],
+          "view": {
+            "nodes": [
+              "Shopper",
+              "OwnCDN",
+              "CDN",
+              "Publish",
+              "Obs"
+            ],
+            "links": [
+              "shop-cdn",
+              "shop-own",
+              "own-cdn",
+              "cdn-publish",
+              "obs-cdn"
+            ],
+            "caption": "A second cache adds control, delay and a metering risk.",
+            "highlight": [
+              "OwnCDN"
+            ]
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/09-launch-opt2.jpg"
+        }
+      ],
+      "decisionPrompt": "Name one choice in this design that nobody has written down as a decision.",
+      "whyNow": [
+        "The parts are right individually; the launch tests them together."
+      ],
+      "concepts": [
+        {
+          "term": "Contract limit as capacity",
+          "definition": "A licensed amount, such as content requests, is a resource a design can exhaust like CPU.",
+          "whyItMatters": "It fails as an invoice instead of an error, so no alarm rings by default.",
+          "example": "Crawlers counted as visitors: 12 months of requests used in 7."
+        },
+        {
+          "term": "Known-result test order",
+          "definition": "An order whose correct total is agreed beforehand.",
+          "whyItMatters": "It turns 'did the patch break pricing?' into a yes or no.",
+          "example": "Twelve orders, run before every patch, catch VAT added twice."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Stability vs. exposure during a freeze",
+          "description": "No change lowers launch risk but leaves published vulnerabilities open.",
+          "chosen": "Freeze everything except security repairs that pass the test orders, approved by one named person."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Monitoring only HTTP 200.",
+          "why": "Pages can be healthy and sell nothing.",
+          "instead": "Probe for a price, add to cart, and alarm on the oldest open queue item."
+        },
+        {
+          "trap": "Trusting 'index status: Ready'.",
+          "why": "Ready describes the state; the backlog column holds the waiting changes.",
+          "instead": "Alarm on backlog growth."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Scheduled jobs stop overnight",
+          "expectedBehavior": "Pages stay fast, new products never reach search, and bulk items stay open.",
+          "mitigation": "Alarm on index backlog and on the oldest open item after 30 minutes. Restarting resumes where work stopped."
+        },
+        {
+          "scenario": "Emergency patch one week after launch",
+          "expectedBehavior": "The freeze exception is used the same evening.",
+          "mitigation": "Automated buyer journeys plus known-result orders on staging, and earlier patches already applied because each builds on the last."
+        },
+        {
+          "scenario": "ERP is down at 08:00",
+          "expectedBehavior": "Shops sell from copied stock and list prices; orders queue in Commerce.",
+          "mitigation": "Handover resumes by shop order number, with a cap on units sold blind for scarce articles."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "One bulk consumer serves product texts and stock alike.",
+          "mitigation": "Schedule large imports away from stock updates, or give them a separate path."
+        },
+        {
+          "issue": "A new customer group or website forces a full price reindex.",
+          "mitigation": "Make such changes in the evening and avoid one group per dealer."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A single influencer video sells a year's stock of one machine in an hour",
+          "detection": "Order rate per article and social mentions",
+          "attractor": "Demand stops following the calendar. Scarcity, not traffic, becomes the product customers argue about.",
+          "business": "Sell exactly what exists and tell everyone else the truth.",
+          "residue": "Already survived. Reservations inside Commerce stop double promises between stock messages, lower ERP figures stop the sale, and cached pages absorb the readers.",
+          "components": [
+            "Commerce",
+            "CommerceDB",
+            "Queue",
+            "Adapter",
+            "CDN"
+          ],
+          "group": "Market",
+          "survived": true
+        },
+        {
+          "stressor": "Shoppers' AI assistants read product pages instead of people",
+          "detection": "Share of visits with assistant user agents, and lower script execution",
+          "attractor": "Part of the audience never runs scripts. A composed page with no prepared metadata offers them empty frames.",
+          "business": "Stay visible and correctly priced in answers written by others.",
+          "residue": "Prepared metadata becomes a maintained copy of the price, refreshed on each price change and included in the daily comparison; user agents are preserved end to end for metering.",
+          "components": [
+            "CDN",
+            "EDS",
+            "Catalog",
+            "OwnCDN",
+            "Obs"
+          ],
+          "group": "Technology"
+        }
+      ],
+      "recap": {
+        "before": "A system right on ordinary days.",
+        "after": "Launch morning is mostly carrying out earlier decisions.",
+        "newRisk": "The next surprise is the choice on no list: keep asking for it."
+      },
+      "view": {
+        "nodes": [
+          "Shopper",
+          "CDN",
+          "Publish",
+          "EDS",
+          "Commerce",
+          "Catalog",
+          "Queue",
+          "Obs"
+        ],
+        "links": [
+          "shop-cdn",
+          "cdn-publish",
+          "cdn-eds",
+          "shop-catalog",
+          "shop-commerce",
+          "obs-commerce",
+          "obs-queue",
+          "obs-cdn",
+          "obs-catalog"
+        ],
+        "caption": "Probes buy like a customer, while alarms watch the queue, index backlog and contract usage.",
+        "highlight": [
+          "Obs",
+          "CDN"
+        ]
+      },
+      "probeLinks": [
+        "aem-content-requests",
+        "acc-indexing",
+        "acc-lifecycle"
+      ]
+    }
+  ],
+  "finalDesign": {
+    "title": "Final Design",
+    "description": "AEM publishes owned content through language masters to country pages and Edge Delivery. The browser composes the page with catalog data and the Commerce core. One checkout app answers price and tax questions within limits. One adapter exchanges stock and orders with the ERP and reads every result, while an independent daily comparison and a synthetic buyer watch for silence.",
+    "view": {
+      "nodes": [
+        "Shopper",
+        "Editor",
+        "CDN",
+        "EDS",
+        "Author",
+        "MSM",
+        "Publish",
+        "Catalog",
+        "Commerce",
+        "CommerceDB",
+        "CheckoutApp",
+        "Tax",
+        "PSP",
+        "Queue",
+        "Adapter",
+        "AdapterDB",
+        "ERP",
+        "PIM",
+        "Problems",
+        "Recon",
+        "Obs"
+      ],
+      "links": [
+        "shop-cdn",
+        "cdn-publish",
+        "cdn-eds",
+        "editor-author",
+        "author-msm",
+        "msm-publish",
+        "author-eds",
+        "shop-catalog",
+        "shop-commerce",
+        "commerce-db",
+        "db-catalog",
+        "commerce-app",
+        "app-erp",
+        "app-tax",
+        "commerce-psp",
+        "pim-db",
+        "adapter-queue",
+        "queue-db",
+        "adapter-commerce",
+        "adapter-ledger",
+        "erp-adapter",
+        "adapter-erp",
+        "adapter-problems",
+        "recon-erp",
+        "recon-db",
+        "recon-problems",
+        "obs-commerce",
+        "obs-queue",
+        "obs-cdn",
+        "obs-catalog"
+      ],
+      "caption": "Content, commerce and the ERP join are separate lanes, tied together by owned records and watched from outside.",
+      "groups": [
+        "content",
+        "shop",
+        "join"
+      ]
+    },
+    "aiVisual": "assets/generated/ai-visuals/final-design.jpg"
+  },
+  "satisfies": {
+    "functional": [
+      {
+        "requirement": "Publish to 22 countries",
+        "how": "Language masters, reviewed translation launches and live copies, with a list of cut inheritances.",
+        "steps": [
+          "content"
+        ]
+      },
+      {
+        "requirement": "Consumers search, pay and track",
+        "how": "Composed storefront over catalog and core; tokenized payment with later capture.",
+        "steps": [
+          "storefront",
+          "checkout"
+        ]
+      },
+      {
+        "requirement": "Dealers order at agreed prices",
+        "how": "One price question per cart with a recorded fallback; the ERP prices the order finally.",
+        "steps": [
+          "checkout",
+          "records"
+        ]
+      },
+      {
+        "requirement": "Exchange stock and orders safely",
+        "how": "Full timed figures, item-level results and shop order number as idempotency key.",
+        "steps": [
+          "erp-join",
+          "reconcile"
+        ]
+      },
+      {
+        "requirement": "Consistent product facts",
+        "how": "The PIM owns them, one direction per field, and shared facts are structured content.",
+        "steps": [
+          "records",
+          "content"
+        ]
+      }
+    ],
+    "nonFunctional": [
+      {
+        "requirement": "Sell during ERP maintenance",
+        "how": "Stock and list prices are copies; orders wait for handover.",
+        "steps": [
+          "records",
+          "erp-join"
+        ]
+      },
+      {
+        "requirement": "Known correction time",
+        "how": "Cache lifetime per content kind, tested purge, publish before the hour.",
+        "steps": [
+          "content",
+          "launch"
+        ]
+      },
+      {
+        "requirement": "No silent oversell",
+        "how": "Item results, off-sale rule and an out-of-band daily comparison.",
+        "steps": [
+          "erp-join",
+          "reconcile"
+        ]
+      },
+      {
+        "requirement": "Patch within three days",
+        "how": "Fewer in-process modules, known-result test orders, freeze exception.",
+        "steps": [
+          "service-model",
+          "launch"
+        ]
+      },
+      {
+        "requirement": "Survive a service-model change",
+        "how": "New logic out of process; a storefront that is not tied to PHP templates.",
+        "steps": [
+          "service-model",
+          "storefront"
+        ]
+      },
+      {
+        "requirement": "Watch contract limits",
+        "how": "Usage alarms, crawler-preserving CDN path, limits table per design.",
+        "steps": [
+          "launch"
+        ]
+      }
+    ]
+  },
+  "technologyChoices": [
+    {
+      "concern": "Commerce engine (this design: Adobe Commerce)",
+      "steps": [
+        "service-model",
+        "checkout"
+      ],
+      "selfHosted": [
+        {
+          "name": "Magento Open Source",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Medusa",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Saleor",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "PostgreSQL",
+          "icon": "assets/tech-icons/postgresql.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "ECS",
+            "icon": "assets/tech-icons/Arch_Amazon-Elastic-Container-Service_64.png"
+          },
+          {
+            "name": "Aurora PostgreSQL",
+            "icon": "assets/tech-icons/Arch_Amazon-Aurora_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Cloud Run",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          },
+          {
+            "name": "Cloud SQL",
+            "icon": "assets/tech-icons/Databases-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure App Service",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Azure Database for PostgreSQL",
+            "icon": "assets/tech-icons/02827-icon-service-Azure-Database-PostgreSQL-Server-Group.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Adobe Commerce brings B2B pricing, multi-site structure and order management that a home-built service would take years to match.",
+        "Hyperscalers sell building blocks, not a shop; choose them only when the shopping model itself is your differentiator."
+      ],
+      "makesIrrelevant": "Commerce as a Cloud Service removes patching, scaling and PHP hosting, along with in-process modules."
+    },
+    {
+      "concern": "Content management and delivery (this design: AEM Sites + Edge Delivery)",
+      "steps": [
+        "content",
+        "storefront"
+      ],
+      "selfHosted": [
+        {
+          "name": "Strapi",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Drupal",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Varnish",
+          "icon": "assets/tech-icons/varnish.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "CloudFront",
+            "icon": "assets/tech-icons/Arch_Amazon-CloudFront_64.png"
+          },
+          {
+            "name": "S3",
+            "icon": "assets/tech-icons/Arch_Amazon-Simple-Storage-Service_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Cloud CDN",
+            "icon": "assets/tech-icons/Networking-512-color.png"
+          },
+          {
+            "name": "Cloud Storage",
+            "icon": "assets/tech-icons/Storage-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Front Door",
+            "icon": "assets/tech-icons/10073-icon-service-Front-Door-and-CDN-Profiles.svg"
+          },
+          {
+            "name": "Azure Blob Storage",
+            "icon": "assets/tech-icons/10781-icon-service-Blob-Page.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "AEM earns its price through multi-site inheritance, translation workflow and governance across many countries.",
+        "For a handful of sites a headless CMS behind a CDN is cheaper and simpler."
+      ],
+      "makesIrrelevant": "Edge Delivery Services makes your own publish servers unnecessary for pages that are the same for everyone."
+    },
+    {
+      "concern": "Catalog search",
+      "steps": [
+        "storefront",
+        "records"
+      ],
+      "selfHosted": [
+        {
+          "name": "OpenSearch",
+          "icon": "assets/tech-icons/opensearch.png"
+        },
+        {
+          "name": "Elasticsearch",
+          "icon": "assets/tech-icons/elasticsearch.png"
+        },
+        {
+          "name": "Apache Solr",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Amazon OpenSearch Service",
+            "icon": "assets/tech-icons/Arch_Amazon-OpenSearch-Service_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Vertex AI Search",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure AI Search",
+            "icon": "assets/tech-icons/10044-icon-service-Cognitive-Search.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "On PaaS, OpenSearch is part of the platform and you can change how the index is built.",
+        "Adobe's Live Search or Catalog Service adds a hosted copy with less control and one more sync to watch."
+      ],
+      "makesIrrelevant": "A hosted catalog service removes search cluster operation, but not the check that products arrived."
+    },
+    {
+      "concern": "Out-of-process extensions and webhooks (this design: Adobe App Builder)",
+      "steps": [
+        "service-model",
+        "checkout"
+      ],
+      "selfHosted": [
+        {
+          "name": "Knative",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Node.js",
+          "icon": "assets/tech-icons/nodejs.png"
+        },
+        {
+          "name": "Kubernetes",
+          "icon": "assets/tech-icons/kubernetes.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "AWS Lambda",
+            "icon": "assets/tech-icons/Arch_AWS-Lambda_64.png"
+          },
+          {
+            "name": "API Gateway",
+            "icon": "assets/tech-icons/Arch_Amazon-API-Gateway_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Cloud Functions",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          },
+          {
+            "name": "Cloud Run",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Functions",
+            "icon": "assets/tech-icons/10029-icon-service-Function-Apps.svg"
+          },
+          {
+            "name": "API Management",
+            "icon": "assets/tech-icons/10042-icon-service-API-Management-Services.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "App Builder ships with Adobe sign-in, events and Commerce integration, with fixed limits: a waiting caller gets an error after 60 seconds.",
+        "Prefer your own cloud for a fixed region, long-lived data or strict latency."
+      ],
+      "makesIrrelevant": "App Builder removes gateway, identity and deployment plumbing for small extensions."
+    },
+    {
+      "concern": "ERP integration and messaging",
+      "steps": [
+        "erp-join",
+        "reconcile"
+      ],
+      "selfHosted": [
+        {
+          "name": "Apache Camel",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "RabbitMQ",
+          "icon": "assets/tech-icons/rabbitmq.png"
+        },
+        {
+          "name": "Apache Kafka",
+          "icon": "assets/tech-icons/kafka.png"
+        },
+        {
+          "name": "PostgreSQL",
+          "icon": "assets/tech-icons/postgresql.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "SQS",
+            "icon": "assets/tech-icons/Arch_Amazon-Simple-Queue-Service_64.png"
+          },
+          {
+            "name": "Step Functions",
+            "icon": "assets/tech-icons/Arch_AWS-Step-Functions_64.png"
+          },
+          {
+            "name": "EventBridge",
+            "icon": "assets/tech-icons/Arch_Amazon-EventBridge_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Pub/Sub",
+            "icon": "assets/tech-icons/IntegrationServices-512-color.png"
+          },
+          {
+            "name": "Workflows",
+            "icon": "assets/tech-icons/IntegrationServices-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Service Bus",
+            "icon": "assets/tech-icons/10836-icon-service-Azure-Service-Bus.svg"
+          },
+          {
+            "name": "Logic Apps",
+            "icon": "assets/tech-icons/10363-icon-service-Logic-Apps-Custom-Connector.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Connectors solve sign-in and field mapping. Conflict rules, repeat detection and comparison stay yours.",
+        "A small durable worker with a relational ledger is enough for this volume; Kafka is not needed."
+      ],
+      "makesIrrelevant": "A managed queue with a dead-letter queue removes retry storage, but not the daily comparison."
+    }
+  ],
+  "interviewScript": [
+    {
+      "phase": "Scope",
+      "time": "0-5 min",
+      "say": [
+        "Ask which systems exist already and which Commerce service model is in place.",
+        "State that load is modest and that correctness across copies is the hard part."
+      ]
+    },
+    {
+      "phase": "Baseline and ownership",
+      "time": "5-15 min",
+      "say": [
+        "Draw one shop calling the ERP live, and compute the 12-second list.",
+        "Choose the service model, then write owner, direction and key for each record."
+      ]
+    },
+    {
+      "phase": "Content and storefront",
+      "time": "15-25 min",
+      "say": [
+        "Separate translation from rollout, and say where a correction can wait.",
+        "Compose the page and name the half-failures."
+      ]
+    },
+    {
+      "phase": "Checkout and ERP",
+      "time": "25-38 min",
+      "say": [
+        "Count synchronous calls and give each a limit and a rule for silence.",
+        "Walk one stock figure and one order through a lost answer."
+      ]
+    },
+    {
+      "phase": "Launch",
+      "time": "38-45 min",
+      "say": [
+        "Freeze with a security exception, synthetic buyer, usage alarms.",
+        "End with the question: which choice is on no list?"
+      ]
+    }
+  ],
+  "levelVariants": [
+    {
+      "level": "Mid-level",
+      "expectations": [
+        "Separates content, shop and ERP, and copies stock instead of asking live.",
+        "Uses a key to avoid duplicate orders.",
+        "Knows CDN copies delay corrections."
+      ]
+    },
+    {
+      "level": "Senior",
+      "expectations": [
+        "Reads item-level results and designs the reservation arithmetic correctly.",
+        "Gives each webhook a limit and a business-chosen fallback.",
+        "Adds reconciliation that does not depend on the integration."
+      ]
+    },
+    {
+      "level": "Staff / Architect",
+      "expectations": [
+        "Starts from service model and module list, and prices the next migration.",
+        "Treats contract limits and patch speed as architecture.",
+        "Names owners for records, departures and freezes, and looks for the undeclared decision."
+      ]
+    }
+  ],
+  "followUps": [
+    "How would you move one country from PaaS to the Cloud Service while eight stay?",
+    "Stock now comes from four warehouses and two carriers. What changes in the reservation arithmetic?",
+    "A dealer wants to send 3,000-line orders by file. Which path do they take?",
+    "How would you take a product off sale everywhere within ten minutes for a safety recall?",
+    "Which parts would you still build with Adobe if the company had two countries instead of 22?"
+  ],
+  "toProbeFurther": {
+    "links": [
+      {
+        "id": "acc-feature-comparison",
+        "group": "Service models and extension",
+        "groupDescription": "Where code may run, who patches, and until when.",
+        "title": "Commerce as a Cloud Service: feature comparison",
+        "url": "https://experienceleague.adobe.com/en/docs/commerce/cloud-service/feature-comparison",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "States that the Cloud Service takes out-of-process code only, and what differs from PaaS."
+      },
+      {
+        "id": "acc-shared-responsibility",
+        "group": "Service models and extension",
+        "groupDescription": "Where code may run, who patches, and until when.",
+        "title": "Shared responsibility on the Cloud Service",
+        "url": "https://experienceleague.adobe.com/en/docs/commerce/cloud-service/security/shared-responsibility",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Who owns patches, apps, access and integrations."
+      },
+      {
+        "id": "acc-lifecycle",
+        "group": "Service models and extension",
+        "groupDescription": "Where code may run, who patches, and until when.",
+        "title": "Adobe Commerce lifecycle policy",
+        "url": "https://experienceleague.adobe.com/en/docs/commerce-operations/release/planning/lifecycle-policy",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Support dates that bound any design on the PHP product."
+      },
+      {
+        "id": "acc-webhook-responses",
+        "group": "Service models and extension",
+        "groupDescription": "Where code may run, who patches, and until when.",
+        "title": "Webhook responses",
+        "url": "https://developer.adobe.com/commerce/extensibility/webhooks/responses",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "The exact meaning of success, exception and replace."
+      },
+      {
+        "id": "acc-webhook-schema",
+        "group": "Service models and extension",
+        "groupDescription": "Where code may run, who patches, and until when.",
+        "title": "Webhook configuration schema",
+        "url": "https://developer.adobe.com/commerce/extensibility/webhooks/xml-schema",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Time limits, soft limits and required behaviour, including the defaults."
+      },
+      {
+        "id": "aem-architecture",
+        "group": "Content and storefront",
+        "groupDescription": "How pages reach visitors and where copies live.",
+        "title": "AEM as a Cloud Service architecture",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/overview/architecture",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Author, publish, delivery and Edge Delivery in one view."
+      },
+      {
+        "id": "aem-caching",
+        "group": "Content and storefront",
+        "groupDescription": "How pages reach visitors and where copies live.",
+        "title": "Caching in AEM as a Cloud Service",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/implementing/content-delivery/caching",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "What publishing clears, and what it does not."
+      },
+      {
+        "id": "aem-content-requests",
+        "group": "Content and storefront",
+        "groupDescription": "How pages reach visitors and where copies live.",
+        "title": "Understanding content requests",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/implementing/using-cloud-manager/content-requests",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "What is metered, and how crawlers are excluded."
+      },
+      {
+        "id": "aem-live-architecture",
+        "group": "Content and storefront",
+        "groupDescription": "How pages reach visitors and where copies live.",
+        "title": "Edge Delivery Services architecture",
+        "url": "https://www.aem.live/docs/architecture",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Content and code stores, preview and publish."
+      },
+      {
+        "id": "aem-live-copy",
+        "group": "Content and storefront",
+        "groupDescription": "How pages reach visitors and where copies live.",
+        "title": "Live Copy overview",
+        "url": "https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/sites/administering/reusing-content/msm/live-copy-overview",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Inheritance states, including the misleading 'up-to-date'."
+      },
+      {
+        "id": "storefront-page",
+        "group": "Content and storefront",
+        "groupDescription": "How pages reach visitors and where copies live.",
+        "title": "How a storefront page loads",
+        "url": "https://experienceleague.adobe.com/en/tools/commerce-storefront/get-started/architecture/how-a-page-loads/",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "The composed product page, step by step."
+      },
+      {
+        "id": "acc-checkout-tutorial",
+        "group": "Checkout, stock and orders",
+        "groupDescription": "Interfaces behind the cart and the ERP join.",
+        "title": "GraphQL checkout tutorial",
+        "url": "https://developer.adobe.com/commerce/webapi/graphql/tutorials/checkout/",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "The requests that make up a checkout."
+      },
+      {
+        "id": "acc-bulk",
+        "group": "Checkout, stock and orders",
+        "groupDescription": "Interfaces behind the cart and the ERP join.",
+        "title": "Bulk endpoints",
+        "url": "https://developer.adobe.com/commerce/webapi/rest/use-rest/bulk-endpoints/",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Why 'accepted' means queued."
+      },
+      {
+        "id": "acc-bulk-status",
+        "group": "Checkout, stock and orders",
+        "groupDescription": "Interfaces behind the cart and the ERP join.",
+        "title": "Operation status endpoints",
+        "url": "https://developer.adobe.com/commerce/webapi/rest/use-rest/operation-status-endpoints/",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "How to read the result of each item."
+      },
+      {
+        "id": "acc-reservations",
+        "group": "Checkout, stock and orders",
+        "groupDescription": "Interfaces behind the cart and the ERP join.",
+        "title": "Source selection and reservations",
+        "url": "https://experienceleague.adobe.com/en/docs/commerce-admin/inventory/basics/selection-reservations",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "The append-only reservation model."
+      },
+      {
+        "id": "acc-consumers",
+        "group": "Checkout, stock and orders",
+        "groupDescription": "Interfaces behind the cart and the ERP join.",
+        "title": "Manage message queues",
+        "url": "https://experienceleague.adobe.com/en/docs/commerce-operations/configuration-guide/message-queues/manage-message-queues",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Consumers, scheduled jobs and their defaults."
+      },
+      {
+        "id": "acc-indexing",
+        "group": "Checkout, stock and orders",
+        "groupDescription": "Interfaces behind the cart and the ERP join.",
+        "title": "Indexing",
+        "url": "https://developer.adobe.com/commerce/php/development/components/indexing/",
+        "source": "Adobe",
+        "type": "Docs",
+        "why": "Partial and full reindexing, and the change log behind them."
+      }
+    ]
+  },
+  "highLevelArchitecture": {
+    "nodes": [
+      {
+        "id": "Shopper",
+        "label": "Shopper / Dealer Browser",
+        "type": "client",
+        "category": "boundary",
+        "traits": [],
+        "description": "Consumer or dealer browser. With a composable storefront it also assembles the page."
+      },
+      {
+        "id": "Editor",
+        "label": "Editors & Translators",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "People who write, translate, approve and publish country pages."
+      },
+      {
+        "id": "CDN",
+        "label": "Adobe CDN",
+        "type": "edge",
+        "category": "traffic",
+        "traits": [
+          "derived"
+        ],
+        "description": "Keeps finished pages near visitors. Every cached copy makes the site faster and a correction slower."
+      },
+      {
+        "id": "OwnCDN",
+        "label": "Company-Owned CDN",
+        "type": "edge",
+        "category": "traffic",
+        "traits": [
+          "derived"
+        ],
+        "description": "An optional second CDN in front of Adobe's. Adobe allows it case by case; it must preserve the user agent."
+      },
+      {
+        "id": "EDS",
+        "label": "Edge Delivery Services",
+        "type": "edge",
+        "category": "traffic",
+        "traits": [],
+        "description": "Serves pages from stored content and block code. Runs no server-side code of the company's own."
+      },
+      {
+        "id": "Author",
+        "label": "AEM Author",
+        "type": "service",
+        "category": "compute",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Experience Manager authoring: pages, templates, policies and content fragments."
+      },
+      {
+        "id": "MSM",
+        "label": "Language Masters & Live Copies",
+        "type": "service",
+        "category": "compute",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Multi Site Manager: one agreed text per language, rolled out to connected country pages."
+      },
+      {
+        "id": "Publish",
+        "label": "AEM Publish + Dispatcher",
+        "type": "service",
+        "category": "compute",
+        "traits": [],
+        "description": "Renders and caches country pages; the only place where the company's own AEM server code runs for visitors."
+      },
+      {
+        "id": "Commerce",
+        "label": "Adobe Commerce Core",
+        "type": "service",
+        "category": "compute",
+        "traits": [
+          "stateless"
+        ],
+        "description": "Cart, checkout, accounts, prices and orders, over GraphQL and REST."
+      },
+      {
+        "id": "Modules",
+        "label": "In-Process Modules",
+        "type": "service",
+        "category": "compute",
+        "traits": [],
+        "description": "Company and vendor PHP code running inside Commerce. Possible on PaaS and own servers, impossible on the Cloud Service."
+      },
+      {
+        "id": "CommerceDB",
+        "label": "Commerce Database",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Carts, orders, accounts, consumer prices, the stored stock copy and the reservation log."
+      },
+      {
+        "id": "Catalog",
+        "label": "Catalog & Search Index",
+        "type": "index",
+        "category": "state",
+        "traits": [
+          "stateful",
+          "derived"
+        ],
+        "description": "Prepared copy of products, prices and availability that shoppers actually search."
+      },
+      {
+        "id": "Queue",
+        "label": "Commerce Message Queue",
+        "type": "queue",
+        "category": "async",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Holds single items of bulk requests until a consumer applies them. 'Accepted' means 'reached this queue'."
+      },
+      {
+        "id": "CheckoutApp",
+        "label": "Checkout App (App Builder)",
+        "type": "service",
+        "category": "compute",
+        "traits": [
+          "stateless"
+        ],
+        "description": "Out-of-process app answering Commerce webhooks for agreed dealer prices and tax."
+      },
+      {
+        "id": "Tax",
+        "label": "Tax Service",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "Third-party tax calculation."
+      },
+      {
+        "id": "PSP",
+        "label": "Payment Provider",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "Holds card data in its own fields and returns a token to the shop."
+      },
+      {
+        "id": "Adapter",
+        "label": "ERP Adapter",
+        "type": "worker",
+        "category": "async",
+        "traits": [],
+        "description": "The single program that exchanges stock, orders, shipments and credit notes between Commerce and the ERP."
+      },
+      {
+        "id": "AdapterDB",
+        "label": "Adapter Ledger",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "What was sent, when it was counted, under which bulk request, and the result of each item."
+      },
+      {
+        "id": "ERP",
+        "label": "ERP (SAP S/4HANA)",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Owns stock, released orders, dealer terms, shipments, invoices and credit notes."
+      },
+      {
+        "id": "PIM",
+        "label": "Product Information System",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Owns product names, descriptions, measurements and translations."
+      },
+      {
+        "id": "Problems",
+        "label": "Problem List",
+        "type": "queue",
+        "category": "async",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Items a machine cannot resolve, each waiting for a named person."
+      },
+      {
+        "id": "Recon",
+        "label": "Daily Comparison",
+        "type": "worker",
+        "category": "ops",
+        "traits": [],
+        "description": "Reads Commerce and the ERP directly, ignoring queue and adapter, and lists differences."
+      },
+      {
+        "id": "Obs",
+        "label": "Synthetic Buyer & Usage Alarms",
+        "type": "observability",
+        "category": "ops",
+        "traits": [],
+        "description": "Looks for a price, fills a cart, and watches backlogs, open items and contract usage."
+      }
+    ],
+    "links": [
+      {
+        "id": "shop-cdn",
+        "from": "Shopper",
+        "to": "CDN",
+        "label": "page"
+      },
+      {
+        "id": "shop-own",
+        "from": "Shopper",
+        "to": "OwnCDN",
+        "label": "page"
+      },
+      {
+        "id": "own-cdn",
+        "from": "OwnCDN",
+        "to": "CDN",
+        "label": "forward with user agent"
+      },
+      {
+        "id": "cdn-publish",
+        "from": "CDN",
+        "to": "Publish",
+        "label": "cache miss"
+      },
+      {
+        "id": "cdn-eds",
+        "from": "CDN",
+        "to": "EDS",
+        "label": "stored page"
+      },
+      {
+        "id": "editor-author",
+        "from": "Editor",
+        "to": "Author",
+        "label": "write, approve, publish"
+      },
+      {
+        "id": "author-msm",
+        "from": "Author",
+        "to": "MSM",
+        "label": "translate, roll out"
+      },
+      {
+        "id": "msm-publish",
+        "from": "MSM",
+        "to": "Publish",
+        "label": "publish country pages"
+      },
+      {
+        "id": "author-eds",
+        "from": "Author",
+        "to": "EDS",
+        "label": "publish content"
+      },
+      {
+        "id": "shop-catalog",
+        "from": "Shopper",
+        "to": "Catalog",
+        "label": "search, product, price"
+      },
+      {
+        "id": "shop-commerce",
+        "from": "Shopper",
+        "to": "Commerce",
+        "label": "cart, checkout, account"
+      },
+      {
+        "id": "commerce-db",
+        "from": "Commerce",
+        "to": "CommerceDB",
+        "label": "orders, reservations"
+      },
+      {
+        "id": "commerce-mod",
+        "from": "Commerce",
+        "to": "Modules",
+        "label": "in-process hooks"
+      },
+      {
+        "id": "db-catalog",
+        "from": "CommerceDB",
+        "to": "Catalog",
+        "label": "index changes"
+      },
+      {
+        "id": "commerce-app",
+        "from": "Commerce",
+        "to": "CheckoutApp",
+        "label": "webhook: price, tax"
+      },
+      {
+        "id": "app-erp",
+        "from": "CheckoutApp",
+        "to": "ERP",
+        "label": "agreed price for cart"
+      },
+      {
+        "id": "app-tax",
+        "from": "CheckoutApp",
+        "to": "Tax",
+        "label": "tax estimate"
+      },
+      {
+        "id": "commerce-psp",
+        "from": "Commerce",
+        "to": "PSP",
+        "label": "authorize token"
+      },
+      {
+        "id": "pim-db",
+        "from": "PIM",
+        "to": "CommerceDB",
+        "label": "selling attributes"
+      },
+      {
+        "id": "adapter-queue",
+        "from": "Adapter",
+        "to": "Queue",
+        "label": "bulk stock figures"
+      },
+      {
+        "id": "queue-db",
+        "from": "Queue",
+        "to": "CommerceDB",
+        "label": "consumer applies item"
+      },
+      {
+        "id": "adapter-commerce",
+        "from": "Adapter",
+        "to": "Commerce",
+        "label": "fetch orders, read results"
+      },
+      {
+        "id": "adapter-ledger",
+        "from": "Adapter",
+        "to": "AdapterDB",
+        "label": "request and item state"
+      },
+      {
+        "id": "erp-adapter",
+        "from": "ERP",
+        "to": "Adapter",
+        "label": "stock, shipment, credit note"
+      },
+      {
+        "id": "adapter-erp",
+        "from": "Adapter",
+        "to": "ERP",
+        "label": "order with shop key"
+      },
+      {
+        "id": "adapter-problems",
+        "from": "Adapter",
+        "to": "Problems",
+        "label": "refused items"
+      },
+      {
+        "id": "recon-erp",
+        "from": "Recon",
+        "to": "ERP",
+        "label": "read directly"
+      },
+      {
+        "id": "recon-db",
+        "from": "Recon",
+        "to": "CommerceDB",
+        "label": "read directly"
+      },
+      {
+        "id": "recon-problems",
+        "from": "Recon",
+        "to": "Problems",
+        "label": "differences"
+      },
+      {
+        "id": "obs-commerce",
+        "from": "Obs",
+        "to": "Commerce",
+        "label": "price and cart probe"
+      },
+      {
+        "id": "obs-queue",
+        "from": "Obs",
+        "to": "Queue",
+        "label": "oldest open item"
+      },
+      {
+        "id": "obs-cdn",
+        "from": "Obs",
+        "to": "CDN",
+        "label": "content-request usage"
+      },
+      {
+        "id": "obs-catalog",
+        "from": "Obs",
+        "to": "Catalog",
+        "label": "index backlog"
+      }
+    ],
+    "types": [
+      {
+        "id": "content",
+        "label": "Content",
+        "nodes": [
+          "Author",
+          "MSM",
+          "Publish",
+          "EDS"
+        ]
+      },
+      {
+        "id": "shop",
+        "label": "Commerce",
+        "nodes": [
+          "Commerce",
+          "Modules",
+          "CommerceDB",
+          "Catalog",
+          "Queue"
+        ]
+      },
+      {
+        "id": "join",
+        "label": "ERP Join",
+        "nodes": [
+          "Adapter",
+          "AdapterDB",
+          "Problems",
+          "Recon"
+        ]
+      }
+    ]
+  },
+  "assets": {
+    "icon": "icon.png"
+  },
+  "aiVisuals": {
+    "requirements": "assets/generated/ai-visuals/requirements.jpg",
+    "capacity": "assets/generated/ai-visuals/capacity.jpg"
+  },
+  "explainerComic": "assets/generated/comic/interview-comic.jpg"
+}

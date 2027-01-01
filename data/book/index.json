@@ -436,6 +436,27 @@
       ]
     },
     {
+      "id": "building-on-adobe",
+      "name": "Building on Adobe",
+      "datasets": [
+        {
+          "id": "adobe-commerce-storefront",
+          "name": "Global Storefront & Launch (Adobe Commerce + AEM)",
+          "path": "data/adobe-commerce-storefront/interview.json"
+        },
+        {
+          "id": "adobe-customer-engagement",
+          "name": "Consent-Aware Engagement (Adobe Experience Platform)",
+          "path": "data/adobe-customer-engagement/interview.json"
+        },
+        {
+          "id": "adobe-content-supply-chain",
+          "name": "Content Supply Chain (Workfront + AEM Assets + GenStudio)",
+          "path": "data/adobe-content-supply-chain/interview.json"
+        }
+      ]
+    },
+    {
       "id": "embedded-and-firmware",
       "name": "Embedded & Firmware",
       "datasets": [
