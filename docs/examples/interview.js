@@ -1066,6 +1066,7 @@
         makeGroup("Wrap-up", wrapupEntries);
 
         renderSettings();
+        renderSourceLink();
     }
 
     // SETTINGS section, pinned at the bottom of the sidebar. Currently holds one
@@ -1112,6 +1113,19 @@
 
         section.appendChild(field);
         els.navList.appendChild(section);
+    }
+
+    // Link to the raw dataset behind this page, the last item in the sidebar.
+    function renderSourceLink() {
+        if (!state.currentDatasetPath) return;
+        const link = document.createElement("a");
+        link.className = "nav-source-link";
+        link.href = state.currentDatasetPath;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = "View interview.json";
+        link.title = "Open the source data of this interview";
+        els.navList.appendChild(link);
     }
 
     // Change the default-visual preference: persist it, snap the current entry's

@@ -412,6 +412,10 @@ mode back to `diagram` when there's no visual. Changing it
 re-renders. To add another setting, extend `renderSettings` and the
 `SETTINGS_KEY` payload.
 
+Below Settings, `renderSourceLink()` appends the last sidebar item: a **View
+interview.json** link that opens the current dataset's raw JSON
+(`state.currentDatasetPath`) in a new tab.
+
 ### Steps Overview / Decision Tree (auto-generated Wrap-up entry)
 
 > The architecture intro entry is labelled **"Final Design"** in the UI (the
