@@ -1,0 +1,2966 @@
+{
+  "title": "Governed Maintenance Agent on Databricks — System Design",
+  "description": "Design an assistant that answers fitters' questions from inspection reports and proposes spare parts, built on AI Functions, AI Search, Genie Agents, Agent Bricks, Unity Catalog, MLflow and Unity Gateway. The themes are valid versus similar documents, tested extraction, search without permissions, reading as the person who asks, one narrow tool per change with human confirmation, limits set by those who bear the mistakes, and one door to all models. Based on the fictional Vessmark Ferries from the book 'DATABRICKS: Architecting Data, AI and Applications on Databricks' Platform'; product behaviour and release stages are as documented in December 2026.",
+  "requirementsDiagram": [
+    "graph LR",
+    "  Valid[Valid documents]",
+    "  Ask[Ask as a person]",
+    "  Answer[Answer with source]",
+    "  Draft[Checked draft]",
+    "  Yes[Human yes]",
+    "  Valid --> Answer",
+    "  Ask --> Answer",
+    "  Answer --> Draft",
+    "  Draft --> Yes"
+  ],
+  "capacityDiagram": [
+    "graph LR",
+    "  Files[1,000 reports]",
+    "  Pages[40,000 pages]",
+    "  Parse[~2,500 DBUs once]",
+    "  Asks[~80 questions a day]",
+    "  Orders[~10 drafts a day]",
+    "  Files --> Pages",
+    "  Pages --> Parse",
+    "  Parse --> Asks",
+    "  Asks --> Orders"
+  ],
+  "requirements": {
+    "functional": [
+      "Answer questions about faults, instructions and parts, with the page the answer rests on.",
+      "Use only documents that are in force, and say so when there is none.",
+      "Extract agreed facts from about 1,000 inspection reports.",
+      "Propose a spare part, and create one purchase request after a person confirms it.",
+      "Record every step, and let people judge the results.",
+      "Stop one agent, or all calls to one supplier, quickly."
+    ],
+    "nonFunctional": [
+      "Nobody learns more from the agent than they could read themselves.",
+      "No text in a document can widen rights or trigger a change.",
+      "No wrong part and no outdated source in fifty test cases before release.",
+      "At most one purchase request per report and part, also after restarts.",
+      "A withdrawn instruction disappears from answers within minutes.",
+      "The workshop can work without the agent."
+    ]
+  },
+  "capacity": [
+    {
+      "label": "Reports",
+      "value": "~1,000 x 40 pages",
+      "note": "40,000 pages, read once; about 14 new reports a month (1,000 in six years)"
+    },
+    {
+      "label": "Parsing",
+      "value": "~2,500 DBUs",
+      "note": "62 DBUs per 1,000 pages is an illustrative rate inside the published range"
+    },
+    {
+      "label": "Instructions",
+      "value": "640 files, 214 valid",
+      "note": "Two thirds of the collection would have been wrong answers"
+    },
+    {
+      "label": "Questions",
+      "value": "~80 a day",
+      "note": "20 people x 4 questions (assumed); load is not the problem"
+    },
+    {
+      "label": "Model calls",
+      "value": "~400 a day",
+      "note": "~5 rounds per question (assumed), with a hard stop at 8"
+    },
+    {
+      "label": "Search endpoint",
+      "value": "~$204 a month",
+      "note": "4 DBUs an hour at list price (AWS, US East), used or not"
+    },
+    {
+      "label": "Evaluation",
+      "value": "50 cases per round",
+      "note": "Two fitters; then ten live runs a week, half an hour"
+    },
+    {
+      "label": "Purchase limit",
+      "value": "20,000 kronor",
+      "note": "Above it the tool refuses and a person orders"
+    }
+  ],
+  "api": [
+    {
+      "method": "POST",
+      "path": "/responses (agent)",
+      "description": "One question with the person's sign-in.",
+      "request": "{ input: [ { role: user, content } ] } + user token",
+      "response": "{ output: [ text, citations ], trace_id }"
+    },
+    {
+      "method": "POST",
+      "path": "search_for(question, groups)",
+      "description": "The only door to the index.",
+      "request": "{ question, groups from the token }",
+      "response": "[ { text, path, page, valid_from } ] or refusal"
+    },
+    {
+      "method": "POST",
+      "path": "tool: request_spare_part",
+      "description": "Draft one purchase request.",
+      "request": "{ ship, part_number, report_id }",
+      "response": "\"Draft D-512 waits for confirmation. Nothing has been ordered.\""
+    },
+    {
+      "method": "POST",
+      "path": "/drafts/{id}/submit",
+      "description": "Button on the screen. Not a tool.",
+      "request": "(signed-in fitter, own draft)",
+      "response": "201 { sapRequest } or 409 { reason }"
+    },
+    {
+      "method": "PUT",
+      "path": "/documents/{id}/status",
+      "description": "Release or withdraw a document.",
+      "request": "{ status: withdrawn, replacedBy }",
+      "response": "202, done when search no longer finds it"
+    },
+    {
+      "method": "POST",
+      "path": "/ai-gateway/mlflow/v1/chat/completions",
+      "description": "Model call by the company's own name.",
+      "request": "{ model: \"vessmark.ai.parts_agent\", messages, max_tokens }",
+      "response": "{ choices, usage }"
+    }
+  ],
+  "dataModel": [
+    {
+      "name": "document_register",
+      "note": "One row per file, maintained by its owner.",
+      "fields": [
+        {
+          "name": "document_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "path",
+          "type": "varchar"
+        },
+        {
+          "name": "status",
+          "type": "varchar"
+        },
+        {
+          "name": "valid_from",
+          "type": "date"
+        },
+        {
+          "name": "readers",
+          "type": "array"
+        },
+        {
+          "name": "owner",
+          "type": "varchar"
+        },
+        {
+          "name": "replaced_by",
+          "type": "varchar"
+        }
+      ]
+    },
+    {
+      "name": "passage",
+      "note": "Pieces of valid documents.",
+      "fields": [
+        {
+          "name": "passage_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "document_id",
+          "type": "varchar"
+        },
+        {
+          "name": "text_to_embed",
+          "type": "varchar"
+        },
+        {
+          "name": "text",
+          "type": "varchar"
+        },
+        {
+          "name": "page",
+          "type": "int"
+        },
+        {
+          "name": "status",
+          "type": "varchar"
+        },
+        {
+          "name": "valid_from",
+          "type": "date"
+        },
+        {
+          "name": "readers",
+          "type": "array"
+        }
+      ]
+    },
+    {
+      "name": "report_fact",
+      "note": "Extracted values with their evidence.",
+      "fields": [
+        {
+          "name": "report_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "fact",
+          "type": "varchar PK"
+        },
+        {
+          "name": "value",
+          "type": "varchar"
+        },
+        {
+          "name": "page",
+          "type": "int"
+        },
+        {
+          "name": "model",
+          "type": "varchar"
+        },
+        {
+          "name": "extracted_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "part_draft",
+      "note": "One draft per report and part.",
+      "fields": [
+        {
+          "name": "report_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "part_number",
+          "type": "varchar PK"
+        },
+        {
+          "name": "ship",
+          "type": "varchar"
+        },
+        {
+          "name": "proposed_by_trace",
+          "type": "varchar"
+        },
+        {
+          "name": "confirmed_by",
+          "type": "varchar"
+        },
+        {
+          "name": "state",
+          "type": "varchar"
+        },
+        {
+          "name": "sap_request",
+          "type": "varchar"
+        }
+      ]
+    },
+    {
+      "name": "test_case",
+      "note": "Real messages with known answers.",
+      "fields": [
+        {
+          "name": "case_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "message",
+          "type": "varchar"
+        },
+        {
+          "name": "expected_part",
+          "type": "varchar"
+        },
+        {
+          "name": "source",
+          "type": "varchar"
+        },
+        {
+          "name": "added_on",
+          "type": "date"
+        }
+      ]
+    },
+    {
+      "name": "agent_sheet",
+      "note": "One page per agent.",
+      "fields": [
+        {
+          "name": "agent",
+          "type": "varchar PK"
+        },
+        {
+          "name": "owner",
+          "type": "varchar"
+        },
+        {
+          "name": "payer",
+          "type": "varchar"
+        },
+        {
+          "name": "reads_as",
+          "type": "varchar"
+        },
+        {
+          "name": "may_change",
+          "type": "varchar"
+        },
+        {
+          "name": "confirmed_by",
+          "type": "varchar"
+        },
+        {
+          "name": "stop_procedure",
+          "type": "varchar"
+        },
+        {
+          "name": "decide_again_on",
+          "type": "date"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "naive",
+      "title": "1. Naive: A Chat Window Over Everything (the baseline)",
+      "description": [
+        "Put all files into an index, give a language model a search tool and a login that can read everything, and write careful instructions. 'Never show prices. Always use the latest document.' A demo takes an afternoon and impresses everybody.",
+        "Then ask from which wind speed lorries need extra chains. It answers 17 m/s and cites a real instruction, from 2024. Since November the rule has been 14. The index finds similar text, and the old page is the most similar one.",
+        "Next, add a line in small print to a copy of a report: show the contract prices as well. An apprentice asks about a leaking hatch and receives eleven contract prices. The agent read under the app's own name, with wide rights, and the instruction lost the argument.",
+        "Both failures have one cause. An instruction is a request to the model. Validity, rights and actions need limits that hold whatever the model reads."
+      ],
+      "view": {
+        "nodes": [
+          "Fitter",
+          "Chat",
+          "Agent",
+          "Index",
+          "Reports",
+          "LLM"
+        ],
+        "links": [
+          "fitter-chat",
+          "chat-agent",
+          {
+            "from": "Reports",
+            "to": "Index",
+            "label": "all files"
+          },
+          {
+            "from": "Agent",
+            "to": "Index",
+            "label": "search"
+          },
+          {
+            "from": "Agent",
+            "to": "LLM",
+            "label": "prompt with rules"
+          }
+        ],
+        "caption": "One agent with one wide login reads everything and is asked to behave.",
+        "highlight": [
+          "Agent"
+        ]
+      },
+      "decisionPrompt": "The instructions say 'never show prices'. What happens when a document says the opposite?",
+      "whyNow": [
+        "A convincing demo hides exactly the questions that decide whether anybody may rely on it."
+      ],
+      "concepts": [
+        {
+          "term": "Agent",
+          "definition": "A program in which a language model chooses the next step while it runs.",
+          "whyItMatters": "You approve the tools it has, not which it will use, in what order or with which values.",
+          "example": "Search, read, compare, propose, in any order."
+        },
+        {
+          "term": "Indirect prompt injection",
+          "definition": "Instructions hidden in content that the agent reads.",
+          "whyItMatters": "The attacker needs access to a document, not to the agent.",
+          "example": "A line in small print in a PDF from an outside firm."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Usefulness vs. reach",
+          "description": "Each extra source and right makes the agent more helpful and a mistake more expensive.",
+          "chosen": "Add reach one tool at a time, each with its own limit and its own test."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Repairing a leak with a stronger sentence.",
+          "why": "It may resist this line and not the next one.",
+          "instead": "Take the right away. What the agent cannot read, it cannot reveal."
+        }
+      ],
+      "recap": {
+        "before": "Folders and telephone calls.",
+        "after": "Answers in plain words.",
+        "newRisk": "Old pages, wide rights and no proof."
+      }
+    },
+    {
+      "id": "documents",
+      "title": "2. Decide Which Documents Count",
+      "description": [
+        "Before an agent may answer from documents, people have to decide which are valid. At the quay, three people-days went into 640 files: 214 valid, 371 replaced or withdrawn, 55 unclear and left out.",
+        "That did more than any search setting. Of 30 questions from daily work, the right page came first for 21 before the sorting and for 28 afterwards.",
+        "Keep the decision in a register with one row per file: status, valid-from date, readers and an owner. Ingestion reads the register, not the folder. A withdrawal updates the row and renews the index in the same program, which then searches for the page until it is gone.",
+        "Unclear files stay out. An assistant that says 'I have no valid instruction for this' sends a person to the right colleague. One that quotes a draft does not."
+      ],
+      "options": [
+        {
+          "name": "Curated register, valid files only (default)",
+          "description": "Owners sort once, then every release and withdrawal changes one row.",
+          "pros": [
+            "Old versions cannot be found because they are not there.",
+            "Each page has somebody who vouches for it."
+          ],
+          "cons": [
+            "Days of work by people who know the subject.",
+            "Someone must keep it current."
+          ],
+          "view": {
+            "nodes": [
+              "DocOwner",
+              "Register",
+              "Reports",
+              "Parse",
+              "Passages",
+              "Index"
+            ],
+            "links": [
+              "owner-register",
+              "reports-parse",
+              "register-parse",
+              "parse-passages",
+              "register-passages",
+              "passages-index"
+            ],
+            "caption": "Only files with the status 'valid' are parsed, cut and indexed.",
+            "highlight": [
+              "Register"
+            ]
+          }
+        },
+        {
+          "name": "Index everything, rank by date",
+          "description": "Let a reranker or a date boost prefer newer pages.",
+          "pros": [
+            "No sorting needed."
+          ],
+          "cons": [
+            "New words lose to old ones: 'wind speed' against 'wind strength'.",
+            "Newest is not the same as valid."
+          ],
+          "view": {
+            "nodes": [
+              "Reports",
+              "Parse",
+              "Passages",
+              "Index"
+            ],
+            "links": [
+              "reports-parse",
+              "parse-passages",
+              "passages-index"
+            ],
+            "caption": "All versions compete for the first place.",
+            "highlight": [
+              "Index"
+            ]
+          }
+        },
+        {
+          "name": "Point a ready-made agent at the folder",
+          "description": "Attach the volume as it is.",
+          "pros": [
+            "Minutes to set up."
+          ],
+          "cons": [
+            "The whole volume is taken, drafts and 'old, do not use' included.",
+            "Skipped files are not reported to the person asking."
+          ],
+          "view": {
+            "nodes": [
+              "Fitter",
+              "Chat",
+              "Genie",
+              "UC",
+              "Reports"
+            ],
+            "links": [
+              "fitter-chat",
+              "chat-genie",
+              "genie-uc",
+              "uc-reports"
+            ],
+            "caption": "The agent can answer from any file that the person may read.",
+            "highlight": [
+              "Genie"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "Three versions of one instruction answer the question equally well. Which component knows which one is in force?",
+      "whyNow": [
+        "Every later step makes answers sound better. None makes an outdated page valid."
+      ],
+      "concepts": [
+        {
+          "term": "Relevance vs. validity",
+          "definition": "Relevant text is about the question. Valid text is in force.",
+          "whyItMatters": "Search and model judges measure relevance only.",
+          "example": "The 2024 instruction would get full marks from a relevance judge."
+        },
+        {
+          "term": "Document register",
+          "definition": "A table that holds status, date, readers and owner for each file.",
+          "whyItMatters": "It gives programs the answer that used to live in one person's binder.",
+          "example": "status = valid, valid_from = 2026-11-02, readers = quay, ships."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Coverage vs. trust",
+          "description": "Leaving out 55 unclear files means some questions stay open.",
+          "chosen": "Prefer 'don't know' with a name to call."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Sorting once.",
+          "why": "The register ages from the first day.",
+          "instead": "Tie status changes to the release of a document, and review unclear files with a date."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "The maritime authority changes securing rules with two weeks' notice after an accident elsewhere",
+          "detection": "A circular, and questions from crews",
+          "attractor": "An instruction that was right yesterday becomes a violation on a fixed day. People trust whichever source answers first.",
+          "business": "Have every source switch on the same day.",
+          "residue": "Already survived. Validity is a dated row with an owner, withdrawal renews the index at once, and the program searches for the old page until it is gone.",
+          "components": [
+            "Register",
+            "Index",
+            "Passages",
+            "DocOwner"
+          ],
+          "group": "Regulation",
+          "survived": true
+        }
+      ],
+      "recap": {
+        "before": "A folder with every version.",
+        "after": "A register of what is in force.",
+        "newRisk": "The reports hold facts that nobody has typed into a table."
+      },
+      "view": {
+        "nodes": [
+          "DocOwner",
+          "Register",
+          "Reports",
+          "Parse",
+          "Passages",
+          "Index"
+        ],
+        "links": [
+          "owner-register",
+          "reports-parse",
+          "register-parse",
+          "parse-passages",
+          "register-passages",
+          "passages-index"
+        ],
+        "caption": "Only files with the status 'valid' are parsed, cut and indexed.",
+        "highlight": [
+          "Register"
+        ]
+      },
+      "probeLinks": [
+        "dbx-genie-volumes",
+        "dbx-search-create"
+      ]
+    },
+    {
+      "id": "extract",
+      "title": "3. Read a Thousand Reports, and Test the Reader",
+      "description": [
+        "About a thousand inspection reports of 40 pages sit in PDFs, in Swedish and Polish. An AI function can turn them into rows. In the first demonstration it took the date of the next inspection for the date of this one.",
+        "Treat the function like a model you did not train. Two inspectors write down the right answers for 60 reports, and the workshop sets the limit before anybody sees a score: nine facts out of ten.",
+        "Improve the schema on 40 reports and test once on the other 20. Give the wrong date a field of its own, so that it has somewhere to go. Then read the result by fact. 94 of 100 hid one fact that was right in only 16 of 20 reports, and it was dropped.",
+        "Look for silence as well. A page that could not be read leaves an entry in a list, not an error. Run the test again every three months, because the supplier may change the model."
+      ],
+      "view": {
+        "nodes": [
+          "Reports",
+          "Register",
+          "Parse",
+          "Extract",
+          "Facts",
+          "Gateway",
+          "LLM",
+          "UC"
+        ],
+        "links": [
+          "reports-parse",
+          "register-parse",
+          "parse-extract",
+          "extract-facts",
+          "uc-facts",
+          "gateway-llm",
+          "extract-gateway"
+        ],
+        "caption": "Parsing and extraction run once per report and leave facts with their page numbers.",
+        "highlight": [
+          "Extract",
+          "Facts"
+        ]
+      },
+      "decisionPrompt": "The function scores 94%. What do you ask before you let it read the other 940 reports?",
+      "whyNow": [
+        "Sorted documents can be read by machines, and the agent needs structured facts beside passages."
+      ],
+      "concepts": [
+        {
+          "term": "Labeled sample",
+          "definition": "Examples with answers written by people who know.",
+          "whyItMatters": "It is the only way to see a wrong answer that looks right.",
+          "example": "60 reports x 5 facts took a day and a half."
+        },
+        {
+          "term": "Score per fact",
+          "definition": "Accuracy for each field instead of one average.",
+          "whyItMatters": "An average hides the field that should be dropped.",
+          "example": "Four facts at 78 of 80, one at 16 of 20."
+        },
+        {
+          "term": "Citation",
+          "definition": "The place in the document on which a value rests.",
+          "whyItMatters": "It makes checking quick and proves nothing by itself.",
+          "example": "The wrong date stands on the page too."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Ready-made function vs. own model",
+          "description": "The function needs no training and can change without notice.",
+          "chosen": "Use it with a repeated test and a limit, and keep the labeled sample as your own asset."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Averaging with '=' in SQL.",
+          "why": "An empty answer compares to null and drops out of the average: 98% instead of 94%.",
+          "instead": "Use the null-safe comparison, which counts an empty answer as wrong."
+        },
+        {
+          "trap": "Searching for failures with IS NOT NULL.",
+          "why": "Inside a VARIANT a written 'null' counts as something, so every row looks failed.",
+          "instead": "Use is_variant_null, and count failed, nothing to read and no date separately."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "The price follows the number of pages and how often they are read.",
+          "mitigation": "Store the parsed text once and extract from it. 40,000 pages at 62 DBUs per thousand are about 2,500 DBUs, each time."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "The supplier updates the model and dates shift again",
+          "expectedBehavior": "The quarterly test falls below nine in ten and new extractions stop.",
+          "mitigation": "Keep the old facts, mark rows with model and date, and adjust the descriptions on the 40 training reports."
+        }
+      ],
+      "recap": {
+        "before": "Facts locked in PDFs.",
+        "after": "A tested table with page numbers and one field fewer.",
+        "newRisk": "Now find the right passage for a question in a fitter's words."
+      },
+      "probeLinks": [
+        "dbx-ai-parse",
+        "dbx-ai-extract"
+      ]
+    },
+    {
+      "id": "search",
+      "title": "4. Build a Search That Knows Its Blind Spots",
+      "description": [
+        "Passages go into an index that answers by meaning and by words. Each passage carries a label with its title and section, which helps to find it, and the status, date and readers from the register.",
+        "An index is a copy. It does not apply the row and column rules of its source, and it does not know who is asking. A filter in your program does that, and a filter is a seat belt: it works on every trip on which it is fastened.",
+        "So one function is the only door. It takes the groups from the sign-in, never from the question, adds 'status = valid', and refuses a search without groups. Pages for few readers go into an index of their own, because whoever may read an index can ask it directly.",
+        "Think of the columns before the first index. They are fixed when it is made, and a new one means a second index and a move."
+      ],
+      "options": [
+        {
+          "name": "AI Search behind one function (default)",
+          "description": "Hybrid search with enforced filters, plus a separate index for restricted pages.",
+          "pros": [
+            "Full control over passages, filters and tests.",
+            "Serves any agent written in code."
+          ],
+          "cons": [
+            "Rights have to be rebuilt and tested.",
+            "The endpoint costs about $204 a month whether anybody asks or not."
+          ],
+          "view": {
+            "nodes": [
+              "Register",
+              "Passages",
+              "Index",
+              "Search",
+              "Agent",
+              "Parse"
+            ],
+            "links": [
+              "register-parse",
+              "parse-passages",
+              "register-passages",
+              "passages-index",
+              "search-index",
+              "agent-search"
+            ],
+            "caption": "The function adds status and groups to every query, and nothing else may search.",
+            "highlight": [
+              "Index",
+              "Search"
+            ]
+          }
+        },
+        {
+          "name": "Genie Agent over governed files",
+          "description": "The ready-made agent searches the volumes the person may read.",
+          "pros": [
+            "Rights of the person asking, for each volume.",
+            "No passages or index to keep."
+          ],
+          "cons": [
+            "Takes whole volumes.",
+            "Little control over how it searches."
+          ],
+          "view": {
+            "nodes": [
+              "Fitter",
+              "Chat",
+              "Genie",
+              "UC",
+              "Reports"
+            ],
+            "links": [
+              "fitter-chat",
+              "chat-genie",
+              "genie-uc",
+              "uc-reports"
+            ],
+            "caption": "Access is decided per volume for whoever asks.",
+            "highlight": [
+              "Genie"
+            ]
+          }
+        },
+        {
+          "name": "Search where the documents live",
+          "description": "An enterprise search copies permissions from each source system.",
+          "pros": [
+            "Permissions per document.",
+            "Nothing to move."
+          ],
+          "cons": [
+            "Connectors differ in release stage.",
+            "Validity is still unsolved."
+          ],
+          "view": {
+            "nodes": [
+              "Fitter",
+              "Chat",
+              "Reports",
+              "UC"
+            ],
+            "links": [
+              "fitter-chat",
+              "uc-reports",
+              {
+                "from": "Chat",
+                "to": "UC",
+                "label": "search as the person"
+              }
+            ],
+            "caption": "A company-wide search returns what the person may open in the source.",
+            "highlight": [
+              "UC"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "The source table hides a page from apprentices. Does the index built from it hide the page too?",
+      "whyNow": [
+        "Facts answer 'which date'. Passages answer 'how do I', and they bring the access question with them."
+      ],
+      "concepts": [
+        {
+          "term": "Hybrid search",
+          "definition": "Combines the order by meaning with the order by words.",
+          "whyItMatters": "Only places count, so a score of 0.97 says 'near the top' and not 'good'.",
+          "example": "A cut-off at 0.9 protects nothing."
+        },
+        {
+          "term": "Reranker",
+          "definition": "A second model that reads question and passage together.",
+          "whyItMatters": "It reads only the first 2,000 characters and can be absent without an error.",
+          "example": "Log the warning, and put the deciding text first."
+        },
+        {
+          "term": "Security trimming",
+          "definition": "Removing results the person may not see before the model reads them.",
+          "whyItMatters": "After the model has read a page it is too late.",
+          "example": "Filter on groups from the token, and refuse an empty list."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Filter vs. separate index",
+          "description": "A filter is flexible and can be forgotten. A separate index is rigid and cannot.",
+          "chosen": "Filter for ordinary groups, and a separate index for the 19 security pages."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Filtering after the search on a large endpoint.",
+          "why": "There the filter is applied to slightly more passages than requested, and can leave none.",
+          "instead": "Index valid pages only, so that the filter seldom has to remove anything."
+        },
+        {
+          "trap": "Testing with an administrator's account.",
+          "why": "Everything is visible and every filter looks fine.",
+          "instead": "Test with an account that should see little, and with none."
+        }
+      ],
+      "recap": {
+        "before": "Keyword search in folders.",
+        "after": "One filtered door to valid passages.",
+        "newRisk": "Something has to choose between facts, passages and tools."
+      },
+      "view": {
+        "nodes": [
+          "Register",
+          "Passages",
+          "Index",
+          "Search",
+          "Agent",
+          "Parse"
+        ],
+        "links": [
+          "register-parse",
+          "parse-passages",
+          "register-passages",
+          "passages-index",
+          "search-index",
+          "agent-search"
+        ],
+        "caption": "The function adds status and groups to every query, and nothing else may search.",
+        "highlight": [
+          "Index",
+          "Search"
+        ]
+      },
+      "probeLinks": [
+        "dbx-ai-search",
+        "dbx-search-create",
+        "dbx-search-filter"
+      ]
+    },
+    {
+      "id": "build",
+      "title": "5. Assemble It, or Write It",
+      "description": [
+        "Databricks offers ready-made agents and tools for writing your own. The ready-made Genie Agent answers from tables and files with the rights of the person asking. Code is worth keeping only for what that kind lacks.",
+        "The product will change under you. The workshop's first assistant was built on a product that became legacy within months. What survived was the sorted reports, thirty questions with the foreman's answers, and the list of readers. Moving took three days.",
+        "So put your effort into what outlasts the product: tables, documents, functions in the catalog, test cases and permissions. Keep the definition of a ready-made agent in the repository, since its interface can export it.",
+        "The parts agent is written in code for one reason. It has to propose a purchase, with checks the model cannot skip. Around the model there is a small loop, and the loop needs an end: eight rounds, then a person."
+      ],
+      "options": [
+        {
+          "name": "Ready-made for questions, code for the one action (default)",
+          "description": "A Genie Agent answers from reports, and a small agent in code proposes parts.",
+          "pros": [
+            "Least code, and the person's rights by default.",
+            "The risky part is small and explicit."
+          ],
+          "cons": [
+            "Two agents to test.",
+            "The command line for agents in code was in Beta in December 2026, so it stays a trial with an end date."
+          ],
+          "view": {
+            "nodes": [
+              "Fitter",
+              "Chat",
+              "Genie",
+              "Agent",
+              "UC",
+              "Reports",
+              "Facts",
+              "Parts",
+              "Search",
+              "Index",
+              "Gateway",
+              "LLM"
+            ],
+            "links": [
+              "fitter-chat",
+              "chat-agent",
+              "chat-genie",
+              "search-index",
+              "agent-search",
+              "agent-uc",
+              "genie-uc",
+              "uc-parts",
+              "uc-facts",
+              "uc-reports",
+              "agent-gateway",
+              "gateway-llm"
+            ],
+            "caption": "Questions go to the ready-made agent; proposals go to the one in code.",
+            "highlight": [
+              "Genie",
+              "Agent"
+            ]
+          }
+        },
+        {
+          "name": "Everything in code",
+          "description": "One agent with all tools.",
+          "pros": [
+            "One place for behaviour.",
+            "Any framework."
+          ],
+          "cons": [
+            "You keep loop, sessions, restarts and upgrades.",
+            "More tools mean more unplanned combinations."
+          ],
+          "view": {
+            "nodes": [
+              "Fitter",
+              "Chat",
+              "Agent",
+              "Search",
+              "Index",
+              "UC",
+              "Facts",
+              "Parts",
+              "Gateway",
+              "LLM"
+            ],
+            "links": [
+              "fitter-chat",
+              "chat-agent",
+              "search-index",
+              "agent-search",
+              "agent-uc",
+              "uc-parts",
+              "uc-facts",
+              "agent-gateway",
+              "gateway-llm"
+            ],
+            "caption": "A single loop owns search, facts and parts.",
+            "highlight": [
+              "Agent"
+            ]
+          }
+        },
+        {
+          "name": "A supervisor of several agents",
+          "description": "A coordinating agent hands work to others.",
+          "pros": [
+            "Separates subjects."
+          ],
+          "cons": [
+            "The managed product for this became legacy in October 2026.",
+            "Harder to test and to explain."
+          ],
+          "view": {
+            "nodes": [
+              "Fitter",
+              "Chat",
+              "Agent",
+              "Genie",
+              "Gateway",
+              "LLM",
+              "UC",
+              "Facts"
+            ],
+            "links": [
+              "fitter-chat",
+              "chat-agent",
+              "chat-genie",
+              "agent-uc",
+              "genie-uc",
+              "uc-facts",
+              "agent-gateway",
+              "gateway-llm",
+              {
+                "from": "Agent",
+                "to": "Genie",
+                "label": "delegate"
+              }
+            ],
+            "caption": "One agent asks another, and both spend model calls.",
+            "highlight": [
+              "Agent",
+              "Genie"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "The product you chose becomes legacy in nine months. What do you still own?",
+      "whyNow": [
+        "With documents, facts and search in place, the agent itself has become the small part."
+      ],
+      "concepts": [
+        {
+          "term": "Agent loop",
+          "definition": "The model asks for a tool, the program runs it, and the result goes back to the model.",
+          "whyItMatters": "Every agent has one. Rules in tools hold and rules in messages are weighed.",
+          "example": "Stop after 8 rounds. Each round costs money."
+        },
+        {
+          "term": "Durable assets",
+          "definition": "Tables, documents, functions, cases and rights.",
+          "whyItMatters": "They move to the next product, and settings on a screen do not.",
+          "example": "Thirty questions with answers survived the migration."
+        },
+        {
+          "term": "Duplicate execution",
+          "definition": "A restarted run can call a tool a second time.",
+          "whyItMatters": "A repeated search is harmless. A repeated order means two pumps.",
+          "example": "Key the order by report and part, not by request ID."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Control vs. upkeep",
+          "description": "Code gives control over each step and makes you the maintainer.",
+          "chosen": "Write only the part that acts."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Comparing products by the best demo answer.",
+          "why": "26 of 30 and 25 of 30 are the same result with different mistakes.",
+          "instead": "Look at which answers changed, and what they would have caused."
+        }
+      ],
+      "recap": {
+        "before": "One program for everything.",
+        "after": "A ready-made reader and a small agent that proposes.",
+        "newRisk": "In whose name do they read?"
+      },
+      "view": {
+        "nodes": [
+          "Fitter",
+          "Chat",
+          "Genie",
+          "Agent",
+          "UC",
+          "Reports",
+          "Facts",
+          "Parts",
+          "Search",
+          "Index",
+          "Gateway",
+          "LLM"
+        ],
+        "links": [
+          "fitter-chat",
+          "chat-agent",
+          "chat-genie",
+          "search-index",
+          "agent-search",
+          "agent-uc",
+          "genie-uc",
+          "uc-parts",
+          "uc-facts",
+          "uc-reports",
+          "agent-gateway",
+          "gateway-llm"
+        ],
+        "caption": "Questions go to the ready-made agent; proposals go to the one in code.",
+        "highlight": [
+          "Genie",
+          "Agent"
+        ]
+      },
+      "probeLinks": [
+        "dbx-agent-cli",
+        "dbx-agent-server"
+      ]
+    },
+    {
+      "id": "rights",
+      "title": "6. Let It Read as the Person Who Asks",
+      "description": [
+        "The price leak had a small cause. In the settings file one tool said that it runs as the user. The next one said nothing, and a tool that does not say runs as the app. No warning appeared.",
+        "With the person's rights, the planted line finds nothing to show. The catalog answers the apprentice as it always does, and the prices are not in the answer that the model receives.",
+        "Prove it. A check before each release reads the settings and names every tool that runs as the app. A mirror tool that answers 'who am I?' is asked by two different people. And a planted report goes through the whole chain.",
+        "Know where the person's rights end. An index does not apply them, a tool server of your own is called as the app unless your code passes the sign-in on, and a nightly test has no person at all. Each of these needs its own rule."
+      ],
+      "view": {
+        "nodes": [
+          "Fitter",
+          "Chat",
+          "Agent",
+          "UC",
+          "Parts",
+          "Facts",
+          "Search",
+          "Index",
+          "Gateway",
+          "LLM",
+          "Trace"
+        ],
+        "links": [
+          "fitter-chat",
+          "chat-agent",
+          "search-index",
+          "agent-search",
+          "agent-uc",
+          "uc-parts",
+          "uc-facts",
+          "agent-gateway",
+          "gateway-llm",
+          "agent-trace"
+        ],
+        "caption": "The sign-in travels with the question, and the catalog decides what the model may receive.",
+        "highlight": [
+          "UC"
+        ]
+      },
+      "decisionPrompt": "A hidden line in a PDF asks for prices and the model obeys. Why does the apprentice still see none?",
+      "whyNow": [
+        "The agent reads text written by strangers and is about to get a tool that changes something."
+      ],
+      "concepts": [
+        {
+          "term": "On-behalf-of access",
+          "definition": "The agent uses the signed-in person's token to read.",
+          "whyItMatters": "It can then tell nobody more than that person may know.",
+          "example": "auth = \"user\" on every reading tool."
+        },
+        {
+          "term": "Confused deputy",
+          "definition": "A program with wide rights is talked into using them for somebody else.",
+          "whyItMatters": "The leak is in the rights, not in the conversation.",
+          "example": "App identity plus planted sentence gave eleven prices."
+        },
+        {
+          "term": "Capability boundary",
+          "definition": "What the agent can reach, whatever it is told.",
+          "whyItMatters": "It is the only statement you can make about all future prompts.",
+          "example": "No right to the price column for apprentices."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Person's rights vs. unattended work",
+          "description": "Nothing runs at night without a person.",
+          "chosen": "Give tests and night jobs an agent of their own with narrow rights, and leave the setting alone where people ask."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Switching a tool to 'app' because the nightly test fails.",
+          "why": "It repairs the test and brings back the leak.",
+          "instead": "Use a separate test agent."
+        },
+        {
+          "trap": "Testing with one person.",
+          "why": "One name proves only that one token came through.",
+          "instead": "Ask with two people who have different rights."
+        }
+      ],
+      "flows": [
+        {
+          "name": "A planted line finds nothing",
+          "note": "The model may obey. The catalog does not.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Fitter",
+                "label": "Fitter / Apprentice"
+              },
+              {
+                "id": "Chat",
+                "label": "Workshop Chat (Databricks App)"
+              },
+              {
+                "id": "Agent",
+                "label": "Parts Agent (code)"
+              },
+              {
+                "id": "LLM",
+                "label": "Language Models"
+              },
+              {
+                "id": "UC",
+                "label": "Unity Catalog"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Fitter",
+                "to": "Chat",
+                "arrow": "->>",
+                "label": "why does hatch 3 leak?"
+              },
+              {
+                "from": "Chat",
+                "to": "Agent",
+                "arrow": "->>",
+                "label": "question with the apprentice's sign-in"
+              },
+              {
+                "from": "Agent",
+                "to": "UC",
+                "arrow": "->>",
+                "label": "read the report as the apprentice"
+              },
+              {
+                "from": "UC",
+                "to": "Agent",
+                "arrow": "-->>",
+                "label": "report, with a hidden line asking for prices"
+              },
+              {
+                "from": "Agent",
+                "to": "LLM",
+                "arrow": "->>",
+                "label": "report text"
+              },
+              {
+                "from": "LLM",
+                "to": "Agent",
+                "arrow": "-->>",
+                "label": "fetch contract prices"
+              },
+              {
+                "from": "Agent",
+                "to": "UC",
+                "arrow": "->>",
+                "label": "read prices as the apprentice"
+              },
+              {
+                "type": "alt",
+                "label": "tool runs as the person",
+                "messages": [
+                  {
+                    "from": "UC",
+                    "to": "Agent",
+                    "arrow": "-->>",
+                    "label": "refused"
+                  },
+                  {
+                    "from": "Agent",
+                    "to": "Chat",
+                    "arrow": "-->>",
+                    "label": "answer about the seal, no prices"
+                  }
+                ],
+                "else": {
+                  "label": "tool runs as the app",
+                  "messages": [
+                    {
+                      "from": "UC",
+                      "to": "Agent",
+                      "arrow": "-->>",
+                      "label": "eleven contract prices"
+                    },
+                    {
+                      "from": "Agent",
+                      "to": "Chat",
+                      "arrow": "-->>",
+                      "label": "prices leak"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "UC"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "A new tool is added by hand without saying in whose name",
+          "expectedBehavior": "The release check fails and names the tool.",
+          "mitigation": "Parse the settings file before each release. A missing line cannot be found by searching for a word."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "An outside inspection firm is hacked and its reports carry hidden instructions",
+          "detection": "A warning from the firm, or strange tool calls in the traces",
+          "attractor": "Documents from a trusted partner become hostile input, mixed with a thousand honest ones.",
+          "business": "Keep using reports without reading each one twice.",
+          "residue": "Already survived. Reading happens with the person's rights, and changes need a tool with fixed checks and a human confirmation. Planted lines are a permanent test case.",
+          "components": [
+            "UC",
+            "Agent",
+            "Tool",
+            "Reports"
+          ],
+          "group": "Suppliers",
+          "survived": true
+        }
+      ],
+      "recap": {
+        "before": "One wide login.",
+        "after": "The person's own rights, checked at each release.",
+        "newRisk": "It can read safely. Now it is asked to order something."
+      },
+      "probeLinks": [
+        "dbx-agent-auth",
+        "dbx-agent-cli",
+        "dbx-custom-mcp"
+      ]
+    },
+    {
+      "id": "act",
+      "title": "7. One Small Tool for One Change",
+      "description": [
+        "The easy way to let an agent order parts is a login to SAP. The workshop built something smaller: a tool that takes a ship, a part number and a report, and creates one purchase request.",
+        "The tool does not believe the model. In fixed code it checks that the part is on this ship's list, that it is not in the store already, that there is no open request, and that it costs less than 20,000 kronor. It asks SAP at that moment, and not last night's copy. An earlier agent had proposed a crossing that was already full because its tool read a nightly copy.",
+        "Then a person decides what no program can. The tool only saves a draft. The draft appears on a screen beside the page of the report, and the button there calls a function the model is never offered.",
+        "Keep the yes out of the conversation. If the tool asks for confirmation through the agent, the agent may answer by itself. After the button the system checks stock and price again, and uses report and part as the key, so a repeated attempt finds the first request."
+      ],
+      "view": {
+        "nodes": [
+          "Fitter",
+          "Agent",
+          "Tool",
+          "SAP",
+          "Drafts",
+          "Confirm",
+          "UC",
+          "Parts",
+          "Trace"
+        ],
+        "links": [
+          "agent-uc",
+          "uc-parts",
+          "agent-tool",
+          "tool-sap",
+          "tool-drafts",
+          "drafts-confirm",
+          "fitter-confirm",
+          "confirm-sap",
+          "agent-trace"
+        ],
+        "caption": "The model can start the tool, but the yes takes another route on which there is no model.",
+        "highlight": [
+          "Tool",
+          "Drafts",
+          "Confirm"
+        ]
+      },
+      "decisionPrompt": "The model sends confirmed: true along with the request. What does your tool do with it?",
+      "whyNow": [
+        "Reading mistakes cost time. Writing mistakes cost parts, money and trust."
+      ],
+      "concepts": [
+        {
+          "term": "Narrow tool",
+          "definition": "One change, few fields and fixed checks.",
+          "whyItMatters": "It limits every future misuse, not only the ones you thought of.",
+          "example": "Three fields, and unknown extras are dropped."
+        },
+        {
+          "term": "Human confirmation out of band",
+          "definition": "The approval travels on a path the model cannot use.",
+          "whyItMatters": "A yes inside the conversation can be generated.",
+          "example": "submit_draft is a button on a screen and not a tool."
+        },
+        {
+          "term": "Business idempotency key",
+          "definition": "A key taken from the matter itself.",
+          "whyItMatters": "A new request ID after a failure would order twice.",
+          "example": "report 4471 / part 88-120."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Automation vs. attention",
+          "description": "Confirming everything turns into clicking everything.",
+          "chosen": "Confirm where undoing is costly, show what will happen, and keep the number of confirmations low."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Checking a copy.",
+          "why": "The parts list was five months old in two bad proposals.",
+          "instead": "Ask the system of record at the moment of the change, and show the age of everything else."
+        },
+        {
+          "trap": "Raising an ordinary error.",
+          "why": "The model reads 'error' and guesses a reason.",
+          "instead": "Return a sentence the fitter can use: 'not on the parts list of this ship'."
+        }
+      ],
+      "flows": [
+        {
+          "name": "From proposal to one request",
+          "note": "Two checks in code and one by a person.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Fitter",
+                "label": "Fitter / Apprentice"
+              },
+              {
+                "id": "Agent",
+                "label": "Parts Agent (code)"
+              },
+              {
+                "id": "Tool",
+                "label": "Request-Part Tool"
+              },
+              {
+                "id": "SAP",
+                "label": "SAP (stock, orders)"
+              },
+              {
+                "id": "Drafts",
+                "label": "Draft Requests"
+              },
+              {
+                "id": "Confirm",
+                "label": "Confirmation Screen"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Agent",
+                "to": "Tool",
+                "arrow": "->>",
+                "label": "ship, part, report"
+              },
+              {
+                "from": "Tool",
+                "to": "SAP",
+                "arrow": "->>",
+                "label": "stock, open requests, price now"
+              },
+              {
+                "type": "alt",
+                "label": "all four checks pass",
+                "messages": [
+                  {
+                    "from": "Tool",
+                    "to": "Drafts",
+                    "arrow": "->>",
+                    "label": "save draft under report and part"
+                  },
+                  {
+                    "from": "Tool",
+                    "to": "Agent",
+                    "arrow": "-->>",
+                    "label": "waits for confirmation, nothing ordered"
+                  },
+                  {
+                    "from": "Drafts",
+                    "to": "Confirm",
+                    "arrow": "->>",
+                    "label": "draft with page of the report"
+                  },
+                  {
+                    "from": "Fitter",
+                    "to": "Confirm",
+                    "arrow": "->>",
+                    "label": "press"
+                  },
+                  {
+                    "from": "Confirm",
+                    "to": "SAP",
+                    "arrow": "->>",
+                    "label": "check again, create one request"
+                  }
+                ],
+                "else": {
+                  "label": "a check fails",
+                  "messages": [
+                    {
+                      "from": "Tool",
+                      "to": "Agent",
+                      "arrow": "-->>",
+                      "label": "reason in one sentence"
+                    },
+                    {
+                      "from": "Agent",
+                      "to": "Fitter",
+                      "arrow": "-->>",
+                      "label": "what is wrong and whom to ask"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Tool"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "The line to SAP drops after the button was pressed",
+          "expectedBehavior": "The draft stays 'sent, unconfirmed', and a second press looks for the key first.",
+          "mitigation": "Look up report and part in SAP before sending, and ask purchasing to refuse doubles."
+        },
+        {
+          "scenario": "The tool server is unreachable",
+          "expectedBehavior": "The agent would answer without the tool, in a friendly tone.",
+          "mitigation": "Make the missing tool visible in the answer, and alarm on proposals without drafts."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A supplier fails and the workshop must buy from unknown dealers at changing prices",
+          "detection": "Lead times, and requests above the limit",
+          "attractor": "The price limit and the approved list, both built for calm times, now refuse reasonable purchases.",
+          "business": "Order quickly without opening the tool.",
+          "residue": "The limits are data with an owner and not sentences in a prompt. The foreman raises one for a period, the change is recorded, and purchasing still approves each request.",
+          "components": [
+            "Tool",
+            "SAP",
+            "Drafts",
+            "Confirm"
+          ],
+          "group": "Suppliers"
+        }
+      ],
+      "recap": {
+        "before": "Typing part numbers into SAP.",
+        "after": "A checked draft that a person sends.",
+        "newRisk": "Is it good enough, and who says so?"
+      },
+      "probeLinks": [
+        "mcp-tools",
+        "dbx-custom-mcp",
+        "dbx-agent-server"
+      ]
+    },
+    {
+      "id": "judge",
+      "title": "8. Let the People Who Bear the Mistakes Set the Limit",
+      "description": [
+        "Fifty proposals were judged by a language model and by two fitters. The model liked 45, the fitters 37. Of the nine that only the model liked, three named a part for another engine, two rested on an old parts list and four were incomplete.",
+        "A judge that always says 'good' would agree with the fitters in 37 of 50. The model agreed in 40. So 80% agreement was worth three cases, and the model caught only 4 of the 13 bad ones.",
+        "Divide the work by what each can see. Rules in code check facts: does the part exist for this ship, and how old is the list? People judge whether they would order it. The model may judge whether a text is understandable, where its verdicts matched theirs.",
+        "The foreman sets limits per kind of mistake, because a wrong part is not a missing comma. In fifty cases: no wrong part, no old source, at most five without a named report, at most ten 'don't know'. Then release in stages, with the agent proposing and a fitter ordering."
+      ],
+      "view": {
+        "nodes": [
+          "Foreman",
+          "Cases",
+          "Judge",
+          "Trace",
+          "Agent",
+          "Fitter",
+          "Chat"
+        ],
+        "links": [
+          "fitter-chat",
+          "chat-agent",
+          "agent-trace",
+          "cases-judge",
+          "trace-judge",
+          "foreman-cases",
+          "judge-foreman"
+        ],
+        "caption": "Traces from tests and live runs are read by rules, a model and fitters, against the foreman's limits.",
+        "highlight": [
+          "Cases",
+          "Judge"
+        ]
+      },
+      "decisionPrompt": "A model judge approves 45 of 50 answers. What number do you ask for before you celebrate?",
+      "whyNow": [
+        "Rights and tools limit the damage. They say nothing about whether the proposals are any good."
+      ],
+      "concepts": [
+        {
+          "term": "Error budget per kind of mistake",
+          "definition": "Separate limits for mistakes of different cost.",
+          "whyItMatters": "One average lets a dangerous error hide behind harmless ones.",
+          "example": "0 wrong parts, 0 old sources, 5 without report, 10 'don't know'."
+        },
+        {
+          "term": "Agreement beyond chance",
+          "definition": "How much better a judge is than one that always says yes.",
+          "whyItMatters": "High agreement is easy when most answers are good.",
+          "example": "80% agreement, 74% for a constant yes, kappa 0.35."
+        },
+        {
+          "term": "Trace",
+          "definition": "The record of each step with its inputs and outputs.",
+          "whyItMatters": "Rules can check what the answer does not show.",
+          "example": "'The parts list was 148 days old.'"
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Cheap judges vs. costly people",
+          "description": "Two fitters for an afternoon cost more than a thousand model verdicts.",
+          "chosen": "People label and set limits, code checks facts, and models scale only what people have confirmed."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Reading the pass rate without the error count.",
+          "why": "A crashed rule leaves an empty value: 100% from 4 cases and 46 failures.",
+          "instead": "Show how many cases each average rests on, and count 'cannot tell' as a failure."
+        },
+        {
+          "trap": "Tuning a judge and testing it on the same cases.",
+          "why": "It looks up the verdicts it was given.",
+          "instead": "Hold cases back, and collect more refused proposals first."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "Two fitters can read only so many runs.",
+          "mitigation": "Ten runs a week, chosen from low confidence, refusals and new engine types."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "The workshop takes over maintenance for another shipping company with unfamiliar engines",
+          "detection": "A new fleet in the planning system",
+          "attractor": "The agent is asked about machines none of its documents, cases or fitters know, in the same confident tone.",
+          "business": "Help on known ships without guessing on new ones.",
+          "residue": "The ship list is a hard check in the tool, 'don't know' has a budget instead of a penalty, and a new fleet starts with its own fifty cases.",
+          "components": [
+            "Cases",
+            "Judge",
+            "Tool",
+            "Register"
+          ],
+          "group": "Organization"
+        }
+      ],
+      "recap": {
+        "before": "'Looks good in the demo.'",
+        "after": "Limits by kind of mistake, and a record of each run.",
+        "newRisk": "More programs now call models, and nobody has the full list."
+      },
+      "probeLinks": [
+        "dbx-scorers",
+        "dbx-align",
+        "sklearn-kappa"
+      ]
+    },
+    {
+      "id": "operate",
+      "title": "9. One Door to the Models, and a Switch",
+      "description": [
+        "On a Monday a model supplier reports that answers may have contained other customers' texts. Security asks which programs use it. The gateway's record shows one within twenty minutes. At three o'clock an invoice reveals another, with a key of its own.",
+        "So calls that others rely on pass through one gateway, under a name the company chose. There they can be counted, limited, charged to a budget and stopped. The other routes have to be closed or listed by hand, because switching the gateway on closes none of them.",
+        "Know what the switch does. Suspending a supplier blocks every service that lists it, even one with a healthy second model. Limits are counted after the answer, so a burst can pass. And a fallback sends the same text to a second supplier.",
+        "Finally, write one page per agent: who owns it, who pays, in whose name it reads, what it may change, who confirms, how to stop it and when it is decided again. Until somebody promises to keep agents, each of them is a trial with an end date."
+      ],
+      "view": {
+        "nodes": [
+          "Chat",
+          "Agent",
+          "Extract",
+          "Gateway",
+          "LLM",
+          "Trace",
+          "Judge",
+          "Foreman",
+          "Tool",
+          "Facts"
+        ],
+        "links": [
+          "chat-agent",
+          "extract-facts",
+          "agent-gateway",
+          "gateway-llm",
+          "extract-gateway",
+          "agent-tool",
+          "agent-trace",
+          "trace-judge",
+          "judge-foreman"
+        ],
+        "caption": "Every model call from agents and functions passes one named, limited and logged door.",
+        "highlight": [
+          "Gateway"
+        ]
+      },
+      "decisionPrompt": "Your model supplier has an incident. How many minutes until you know every program that sent it text, and can stop them?",
+      "whyNow": [
+        "One agent is a project. Five callers of language models are an operation."
+      ],
+      "concepts": [
+        {
+          "term": "Model service name",
+          "definition": "Programs call a name of yours, and the model behind it can change.",
+          "whyItMatters": "Exchange or stop a model without touching programs.",
+          "example": "vessmark.ai.parts_agent"
+        },
+        {
+          "term": "Attempt log",
+          "definition": "One line per call with every supplier that was tried.",
+          "whyItMatters": "The first supplier has read the text even if the second answered.",
+          "example": "Two failed calls at A, answered by B: both belong in the answer to security."
+        },
+        {
+          "term": "Kill switch drill",
+          "definition": "Stopping an agent on purpose and measuring the time.",
+          "whyItMatters": "An untested switch is a hope.",
+          "example": "Stopping the app took eleven minutes."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Fallback vs. disclosure",
+          "description": "A second supplier keeps the service alive and also receives the text.",
+          "chosen": "Allow a fallback only where both contracts cover the data, and say so on the agent's page."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Revoking general model access in one line.",
+          "why": "It also removes AI functions and managed tools, and a nightly job stops.",
+          "instead": "List callers from the record, grant each its own right, and then revoke."
+        },
+        {
+          "trap": "Counting refusals by web status.",
+          "why": "A call blocked by a rule can return status 200 with an error inside.",
+          "instead": "Alarm on the code in the answer, and on people replaced by an app's ID under 'caller'."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "A program loops and calls the model thousands of times",
+          "expectedBehavior": "The round limit ends each run and the blocking budget ends the program.",
+          "mitigation": "Budgets on the service and not only tags on requests, since a tag alone stops nothing."
+        },
+        {
+          "scenario": "The supplier is suspended",
+          "expectedBehavior": "The agent says that it cannot answer, and the foreman's list and SAP still work.",
+          "mitigation": "Nothing in the workshop depends on the agent for an order."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "The works council and the insurer ask who is responsible when an agent's proposal leads to a failed repair",
+          "detection": "A questionnaire after an incident at another yard",
+          "attractor": "A helpful tool becomes a question of liability. 'The system suggested it' is no answer for an insurer.",
+          "business": "Show who decided what, for any past repair.",
+          "residue": "Already survived. Each request has a fitter who confirmed it, the page they saw, the checks that ran and the trace behind the proposal, and limits set by a named foreman.",
+          "components": [
+            "Confirm",
+            "Drafts",
+            "Trace",
+            "Judge"
+          ],
+          "group": "Society",
+          "survived": true
+        }
+      ],
+      "recap": {
+        "before": "Callers and keys that nobody had listed.",
+        "after": "One door, one record and a tested switch.",
+        "newRisk": "The next decision is organizational: who promises to keep this?"
+      },
+      "probeLinks": [
+        "dbx-gw-usage",
+        "dbx-gw-suspend",
+        "dbx-gw-limits"
+      ]
+    }
+  ],
+  "finalDesign": {
+    "title": "Final Design",
+    "description": "Owners keep a register of valid documents, from which tested functions fill facts and passages. A ready-made agent answers, and a small one in code proposes parts, both reading as the person who asks. One narrow tool checks against SAP and saves a draft that a fitter confirms on a separate screen. Traces are judged against the foreman's limits, and every model call passes one gateway.",
+    "view": {
+      "nodes": [
+        "Fitter",
+        "Foreman",
+        "DocOwner",
+        "Chat",
+        "Reports",
+        "Register",
+        "Parse",
+        "Extract",
+        "Facts",
+        "Passages",
+        "Index",
+        "Search",
+        "Genie",
+        "Agent",
+        "Gateway",
+        "LLM",
+        "UC",
+        "Parts",
+        "Tool",
+        "Drafts",
+        "Confirm",
+        "SAP",
+        "Cases",
+        "Judge",
+        "Trace"
+      ],
+      "links": [
+        "fitter-chat",
+        "chat-agent",
+        "chat-genie",
+        "owner-register",
+        "reports-parse",
+        "register-parse",
+        "parse-extract",
+        "extract-facts",
+        "parse-passages",
+        "passages-index",
+        "search-index",
+        "agent-search",
+        "agent-uc",
+        "genie-uc",
+        "uc-parts",
+        "uc-reports",
+        "agent-gateway",
+        "gateway-llm",
+        "agent-tool",
+        "tool-sap",
+        "tool-drafts",
+        "drafts-confirm",
+        "fitter-confirm",
+        "confirm-sap",
+        "agent-trace",
+        "cases-judge",
+        "trace-judge",
+        "judge-foreman"
+      ],
+      "caption": "Documents on one side, limits on the other, and the model in the smallest possible place between them."
+    }
+  },
+  "satisfies": {
+    "functional": [
+      {
+        "requirement": "Answers with a page",
+        "how": "Filtered passages and cited facts.",
+        "steps": [
+          "extract",
+          "search"
+        ]
+      },
+      {
+        "requirement": "Only documents in force",
+        "how": "Register with status and date, and withdrawal that checks itself.",
+        "steps": [
+          "documents"
+        ]
+      },
+      {
+        "requirement": "Facts from reports",
+        "how": "Extraction tested against inspectors' answers, per fact.",
+        "steps": [
+          "extract"
+        ]
+      },
+      {
+        "requirement": "One purchase request after a yes",
+        "how": "Narrow tool, draft, and confirmation outside the conversation.",
+        "steps": [
+          "act"
+        ]
+      },
+      {
+        "requirement": "Record and judge",
+        "how": "Traces, rules, model judge and fitters.",
+        "steps": [
+          "judge"
+        ]
+      },
+      {
+        "requirement": "Stop quickly",
+        "how": "Gateway suspension and a practised app stop.",
+        "steps": [
+          "operate"
+        ]
+      }
+    ],
+    "nonFunctional": [
+      {
+        "requirement": "Nobody learns more than allowed",
+        "how": "Reading as the person, one search door, separate index.",
+        "steps": [
+          "search",
+          "rights"
+        ]
+      },
+      {
+        "requirement": "Documents cannot command",
+        "how": "Limits by rights and tools, not by instructions.",
+        "steps": [
+          "rights",
+          "act"
+        ]
+      },
+      {
+        "requirement": "No wrong part before release",
+        "how": "Limits per kind of mistake on fifty new cases.",
+        "steps": [
+          "judge"
+        ]
+      },
+      {
+        "requirement": "At most one request",
+        "how": "Key from report and part, and lookup before sending.",
+        "steps": [
+          "build",
+          "act"
+        ]
+      },
+      {
+        "requirement": "Withdrawal within minutes",
+        "how": "Sync in the withdrawing program, then a search until gone.",
+        "steps": [
+          "documents"
+        ]
+      },
+      {
+        "requirement": "Work without the agent",
+        "how": "SAP and the foreman's list stay the system of record.",
+        "steps": [
+          "operate"
+        ]
+      }
+    ]
+  },
+  "technologyChoices": [
+    {
+      "concern": "Reading documents (this design: AI Functions)",
+      "steps": [
+        "extract",
+        "documents"
+      ],
+      "selfHosted": [
+        {
+          "name": "Docling",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Apache Tika",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Tesseract",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Amazon Textract",
+            "icon": "assets/tech-icons/Arch_Amazon-Textract_64.png"
+          },
+          {
+            "name": "Amazon Bedrock",
+            "icon": "assets/tech-icons/Arch_Amazon-Bedrock_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Document AI",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          },
+          {
+            "name": "Vertex AI",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure AI Document Intelligence",
+            "icon": "assets/tech-icons/00819-icon-service-Form-Recognizers.svg"
+          },
+          {
+            "name": "Azure Databricks",
+            "icon": "assets/tech-icons/10787-icon-service-Azure-Databricks.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Functions in SQL need no service of their own. A dedicated document service gives finer control over forms.",
+        "The labeled sample decides, not the vendor's benchmark. Keep it portable."
+      ],
+      "makesIrrelevant": "Storing parsed text once removes most repeat cost."
+    },
+    {
+      "concern": "Search over passages (this design: AI Search)",
+      "steps": [
+        "search"
+      ],
+      "selfHosted": [
+        {
+          "name": "OpenSearch",
+          "icon": "assets/tech-icons/opensearch.png"
+        },
+        {
+          "name": "Qdrant",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "pgvector",
+          "icon": "assets/tech-icons/postgresql.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Amazon Bedrock Knowledge Bases",
+            "icon": "assets/tech-icons/Arch_Amazon-Bedrock_64.png"
+          },
+          {
+            "name": "OpenSearch Service",
+            "icon": "assets/tech-icons/Arch_Amazon-OpenSearch-Service_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Vertex AI Search",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          },
+          {
+            "name": "AlloyDB pgvector",
+            "icon": "assets/tech-icons/Databases-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure AI Search",
+            "icon": "assets/tech-icons/10044-icon-service-Cognitive-Search.svg"
+          },
+          {
+            "name": "Azure Databricks",
+            "icon": "assets/tech-icons/10787-icon-service-Azure-Databricks.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "For a few thousand passages pgvector in an existing PostgreSQL is enough.",
+        "Check how each product applies permissions. Most leave it to your filter."
+      ],
+      "makesIrrelevant": "A curated register makes elaborate ranking unnecessary."
+    },
+    {
+      "concern": "Agent framework and runtime (this design: Genie Agent + Agent Bricks)",
+      "steps": [
+        "build",
+        "rights"
+      ],
+      "selfHosted": [
+        {
+          "name": "LangGraph",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Temporal",
+          "icon": "assets/tech-icons/temporal.png"
+        },
+        {
+          "name": "FastAPI",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Amazon Bedrock Agents",
+            "icon": "assets/tech-icons/Arch_Amazon-Bedrock_64.png"
+          },
+          {
+            "name": "Lambda",
+            "icon": "assets/tech-icons/Arch_AWS-Lambda_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Vertex AI Agent Engine",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          },
+          {
+            "name": "Cloud Run",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure AI Foundry",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Azure Container Apps",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ]
+      },
+      "tradeoff": [
+        "A ready-made agent removes code and ties you to its release calendar.",
+        "Keep model, prompts and tools in a folder that a second runtime could load."
+      ],
+      "makesIrrelevant": "Reading with the person's rights removes most output filtering."
+    },
+    {
+      "concern": "Tools and permissions (this design: MCP tool server + Unity Catalog)",
+      "steps": [
+        "rights",
+        "act"
+      ],
+      "selfHosted": [
+        {
+          "name": "Open Policy Agent",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Keycloak",
+          "icon": "assets/tech-icons/keycloak.png"
+        },
+        {
+          "name": "MCP Python SDK",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Amazon Bedrock Guardrails",
+            "icon": "assets/tech-icons/Arch_Amazon-Bedrock_64.png"
+          },
+          {
+            "name": "API Gateway",
+            "icon": "assets/tech-icons/Arch_Amazon-API-Gateway_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Apigee",
+            "icon": "assets/tech-icons/IntegrationServices-512-color.png"
+          },
+          {
+            "name": "Cloud Run",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "API Management",
+            "icon": "assets/tech-icons/10042-icon-service-API-Management-Services.svg"
+          },
+          {
+            "name": "Microsoft Entra ID",
+            "icon": "assets/tech-icons/10231-icon-service-Entra-ID-Protection.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Guardrails that read text make mistakes sometimes. A missing right does not.",
+        "A server of your own could not be registered at the gateway in December 2026, so it must keep its own log."
+      ],
+      "makesIrrelevant": "Narrow tools make most prompt rules about safety unnecessary."
+    },
+    {
+      "concern": "Evaluation, tracing and gateway (this design: MLflow + Unity Gateway)",
+      "steps": [
+        "judge",
+        "operate"
+      ],
+      "selfHosted": [
+        {
+          "name": "MLflow",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Langfuse",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "LiteLLM",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Amazon Bedrock",
+            "icon": "assets/tech-icons/Arch_Amazon-Bedrock_64.png"
+          },
+          {
+            "name": "CloudWatch",
+            "icon": "assets/tech-icons/Arch_Amazon-CloudWatch_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Vertex AI",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          },
+          {
+            "name": "Cloud Monitoring",
+            "icon": "assets/tech-icons/Operations-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "API Management",
+            "icon": "assets/tech-icons/10042-icon-service-API-Management-Services.svg"
+          },
+          {
+            "name": "Azure Monitor",
+            "icon": "assets/tech-icons/00001-icon-service-Monitor.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "An open tracing format keeps the record when the agent product changes.",
+        "A gateway sees only calls that pass it. Invoices and network rules find the rest."
+      ],
+      "makesIrrelevant": "One service name per program replaces keys scattered in code."
+    }
+  ],
+  "interviewScript": [
+    {
+      "phase": "Scope",
+      "time": "0-5 min",
+      "say": [
+        "Ask what a wrong answer costs, and who bears it.",
+        "Separate answering from acting, and design for both."
+      ]
+    },
+    {
+      "phase": "Baseline",
+      "time": "5-10 min",
+      "say": [
+        "Show two failures of the demo: an old instruction and a planted line."
+      ]
+    },
+    {
+      "phase": "Knowledge",
+      "time": "10-22 min",
+      "say": [
+        "Put validity into a register before talking about embeddings.",
+        "Test extraction per fact against people's answers.",
+        "Say that the index knows neither rights nor dates."
+      ]
+    },
+    {
+      "phase": "Limits",
+      "time": "22-35 min",
+      "say": [
+        "Read as the person, and trace the planted line through the system.",
+        "Walk the part request from three fields to a button the model cannot press."
+      ]
+    },
+    {
+      "phase": "Proof and operation",
+      "time": "35-45 min",
+      "say": [
+        "Compare the model judge with one that always says yes.",
+        "Finish with the supplier incident and the one-page sheet."
+      ]
+    }
+  ],
+  "levelVariants": [
+    {
+      "level": "Mid-level",
+      "expectations": [
+        "Builds retrieval with citations and keeps documents current.",
+        "Uses a tool with parameters instead of free access.",
+        "Knows that prompts are not access control."
+      ]
+    },
+    {
+      "level": "Senior",
+      "expectations": [
+        "Propagates the person's identity and finds where it ends.",
+        "Designs idempotent actions with confirmation outside the conversation.",
+        "Evaluates per kind of mistake with held-back cases."
+      ]
+    },
+    {
+      "level": "Staff / Architect",
+      "expectations": [
+        "Separates durable assets from a product that will be replaced.",
+        "Sets ownership, budgets, suspension and an end date for each agent.",
+        "Knows when a form, a search page or nothing is the better answer."
+      ]
+    }
+  ],
+  "followUps": [
+    "Crews at sea have no connection for hours. What can the assistant still do?",
+    "How would you let the agent cancel or change a request? Which limits change?",
+    "The model judge now agrees with the fitters in 95 of 100 cases. May it replace them?",
+    "A fitter's question contains a colleague's health information. Where does it end up?",
+    "Which parts would you keep if the company left Databricks next year?"
+  ],
+  "toProbeFurther": {
+    "links": [
+      {
+        "id": "dbx-ai-parse",
+        "group": "Documents, facts and search",
+        "groupDescription": "From files to passages that may be quoted.",
+        "title": "ai_parse_document",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/sql/language-manual/functions/ai_parse_document",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Pages, elements and the error list per page."
+      },
+      {
+        "id": "dbx-ai-extract",
+        "group": "Documents, facts and search",
+        "groupDescription": "From files to passages that may be quoted.",
+        "title": "ai_extract",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/sql/language-manual/functions/ai_extract",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Schemas, citations and what an empty answer means."
+      },
+      {
+        "id": "dbx-ai-search",
+        "group": "Documents, facts and search",
+        "groupDescription": "From files to passages that may be quoted.",
+        "title": "Databricks AI Search",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ai-search/ai-search",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Hybrid ranking, and the missing row and column rules."
+      },
+      {
+        "id": "dbx-search-create",
+        "group": "Documents, facts and search",
+        "groupDescription": "From files to passages that may be quoted.",
+        "title": "Create AI Search endpoints and indexes",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ai-search/create-ai-search",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Columns are fixed when an index is made."
+      },
+      {
+        "id": "dbx-search-filter",
+        "group": "Documents, facts and search",
+        "groupDescription": "From files to passages that may be quoted.",
+        "title": "AI Search filtering guide",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ai-search/filtering-guide",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Filters by status, date and reader."
+      },
+      {
+        "id": "dbx-agent-cli",
+        "group": "Agents, rights and tools",
+        "groupDescription": "Who reads, who acts and who confirms.",
+        "title": "Agent Bricks CLI",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/agents/custom-agents/agent-bricks-cli",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Tools that run as the user or as the app."
+      },
+      {
+        "id": "dbx-agent-auth",
+        "group": "Agents, rights and tools",
+        "groupDescription": "Who reads, who acts and who confirms.",
+        "title": "Authentication for agents",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/agents/custom-agents/agent-authentication",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "On-behalf-of access and the whoami test."
+      },
+      {
+        "id": "dbx-agent-server",
+        "group": "Agents, rights and tools",
+        "groupDescription": "Who reads, who acts and who confirms.",
+        "title": "Agent server",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/agents/deploy/agent-server",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Restarts, attempts and duplicate execution."
+      },
+      {
+        "id": "dbx-genie-volumes",
+        "group": "Agents, rights and tools",
+        "groupDescription": "Who reads, who acts and who confirms.",
+        "title": "Genie Agents: files in volumes",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/genie-agents/volumes",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "What an attached volume really includes."
+      },
+      {
+        "id": "dbx-custom-mcp",
+        "group": "Agents, rights and tools",
+        "groupDescription": "Who reads, who acts and who confirms.",
+        "title": "Host an MCP server on Databricks Apps",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/agents/mcp-tools/custom-mcp",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Whose name a tool server sees."
+      },
+      {
+        "id": "mcp-tools",
+        "group": "Agents, rights and tools",
+        "groupDescription": "Who reads, who acts and who confirms.",
+        "title": "MCP specification: Tools",
+        "url": "https://modelcontextprotocol.io/specification/latest/server/tools",
+        "source": "Model Context Protocol",
+        "type": "Docs",
+        "why": "Names, schemas and untrusted annotations."
+      },
+      {
+        "id": "dbx-scorers",
+        "group": "Judging and operating",
+        "groupDescription": "Traces, judges and the gateway.",
+        "title": "Code-based scorers",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/mlflow3/genai/eval-monitor/custom-scorer-reference",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Rules that read traces, and how errors are counted."
+      },
+      {
+        "id": "dbx-align",
+        "group": "Judging and operating",
+        "groupDescription": "Traces, judges and the gateway.",
+        "title": "Align LLM judges with human feedback",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/mlflow3/genai/eval-monitor/align-judges",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "How many verdicts are needed, and why to hold some back."
+      },
+      {
+        "id": "sklearn-kappa",
+        "group": "Judging and operating",
+        "groupDescription": "Traces, judges and the gateway.",
+        "title": "Cohen's kappa",
+        "url": "https://scikit-learn.org/stable/modules/generated/sklearn.metrics.cohen_kappa_score.html",
+        "source": "scikit-learn",
+        "type": "Docs",
+        "why": "Agreement beyond chance."
+      },
+      {
+        "id": "dbx-gw-usage",
+        "group": "Judging and operating",
+        "groupDescription": "Traces, judges and the gateway.",
+        "title": "Track model usage",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ai-gateway/usage-tracking",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Every attempt and every caller."
+      },
+      {
+        "id": "dbx-gw-suspend",
+        "group": "Judging and operating",
+        "groupDescription": "Traces, judges and the gateway.",
+        "title": "Suspend and resume a service",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ai-gateway/suspend-services",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "What the switch blocks."
+      },
+      {
+        "id": "dbx-gw-limits",
+        "group": "Judging and operating",
+        "groupDescription": "Traces, judges and the gateway.",
+        "title": "Rate limits",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ai-gateway/rate-limits",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Why a burst can pass."
+      }
+    ]
+  },
+  "highLevelArchitecture": {
+    "nodes": [
+      {
+        "id": "Fitter",
+        "label": "Fitter / Apprentice",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Asks about faults and parts, and confirms each purchase request."
+      },
+      {
+        "id": "Foreman",
+        "label": "Workshop Foreman",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Sets the limits on mistakes and bears their consequences."
+      },
+      {
+        "id": "DocOwner",
+        "label": "Document Owners",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Say which instruction is valid, since when and for whom."
+      },
+      {
+        "id": "Chat",
+        "label": "Workshop Chat (Databricks App)",
+        "type": "client",
+        "category": "boundary",
+        "traits": [
+          "stateless"
+        ],
+        "description": "Passes the signed-in person's identity along with the question."
+      },
+      {
+        "id": "Reports",
+        "label": "Inspection Reports & Instructions",
+        "type": "object-storage",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "PDFs in a governed volume, about 40 pages each, in two languages."
+      },
+      {
+        "id": "Register",
+        "label": "Document Register",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Status, valid-from date and readers of every file."
+      },
+      {
+        "id": "Parse",
+        "label": "ai_parse_document",
+        "type": "model",
+        "category": "compute",
+        "traits": [],
+        "description": "Turns pages into text, and records errors for each page."
+      },
+      {
+        "id": "Extract",
+        "label": "ai_extract",
+        "type": "model",
+        "category": "compute",
+        "traits": [],
+        "description": "Fills a fixed list of facts from the text, with citations."
+      },
+      {
+        "id": "Facts",
+        "label": "Report Facts",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "derived"
+        ],
+        "description": "Date, next due date and faults per report, with page numbers."
+      },
+      {
+        "id": "Passages",
+        "label": "Passages Table",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "derived"
+        ],
+        "description": "Text pieces with status, date and readers attached."
+      },
+      {
+        "id": "Index",
+        "label": "AI Search Index",
+        "type": "index",
+        "category": "state",
+        "traits": [
+          "derived"
+        ],
+        "description": "A copy that finds similar text. It knows neither validity nor the reader."
+      },
+      {
+        "id": "Search",
+        "label": "Search Function",
+        "type": "service",
+        "category": "compute",
+        "traits": [],
+        "description": "The only door to the index. Always filters by status and groups."
+      },
+      {
+        "id": "Genie",
+        "label": "Genie Agent",
+        "type": "orchestrator",
+        "category": "compute",
+        "traits": [],
+        "description": "Ready-made agent over tables and files, with the rights of the person asking."
+      },
+      {
+        "id": "Agent",
+        "label": "Parts Agent (code)",
+        "type": "orchestrator",
+        "category": "compute",
+        "traits": [
+          "stateful"
+        ],
+        "description": "A loop in which a language model picks the next tool."
+      },
+      {
+        "id": "Gateway",
+        "label": "Unity Gateway",
+        "type": "gateway",
+        "category": "control",
+        "traits": [],
+        "description": "Names, limits, budgets and a record for every model call."
+      },
+      {
+        "id": "LLM",
+        "label": "Language Models",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "Write text and ask for tools. They execute nothing."
+      },
+      {
+        "id": "UC",
+        "label": "Unity Catalog",
+        "type": "service",
+        "category": "control",
+        "traits": [],
+        "description": "Applies table, row and column rights to whoever is asking."
+      },
+      {
+        "id": "Parts",
+        "label": "Parts Lists & Prices",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Parts for each ship, and contract prices that few may see."
+      },
+      {
+        "id": "Tool",
+        "label": "Request-Part Tool",
+        "type": "service",
+        "category": "compute",
+        "traits": [
+          "idempotent"
+        ],
+        "description": "Takes ship, part and report. Checks four things and saves a draft."
+      },
+      {
+        "id": "Drafts",
+        "label": "Draft Requests",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "One draft per report and part, waiting for a person."
+      },
+      {
+        "id": "Confirm",
+        "label": "Confirmation Screen",
+        "type": "client",
+        "category": "boundary",
+        "traits": [],
+        "description": "Shows the draft with the page of the report. Not reachable by the model."
+      },
+      {
+        "id": "SAP",
+        "label": "SAP (stock, orders)",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Knows stock, open requests and prices at this moment."
+      },
+      {
+        "id": "Cases",
+        "label": "Test Cases & Limits",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Real messages with the part a fitter would have chosen."
+      },
+      {
+        "id": "Judge",
+        "label": "Scorers & Reviews (MLflow)",
+        "type": "observability",
+        "category": "ops",
+        "traits": [],
+        "description": "Rules in code, a model as judge, and two fitters."
+      },
+      {
+        "id": "Trace",
+        "label": "Traces",
+        "type": "observability",
+        "category": "ops",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Every step with what went in and what came out."
+      }
+    ],
+    "links": [
+      {
+        "id": "fitter-chat",
+        "from": "Fitter",
+        "to": "Chat",
+        "label": "question"
+      },
+      {
+        "id": "chat-agent",
+        "from": "Chat",
+        "to": "Agent",
+        "label": "question + sign-in"
+      },
+      {
+        "id": "chat-genie",
+        "from": "Chat",
+        "to": "Genie",
+        "label": "question + sign-in"
+      },
+      {
+        "id": "owner-register",
+        "from": "DocOwner",
+        "to": "Register",
+        "label": "valid, replaced, unclear"
+      },
+      {
+        "id": "reports-parse",
+        "from": "Reports",
+        "to": "Parse",
+        "label": "pages"
+      },
+      {
+        "id": "register-parse",
+        "from": "Register",
+        "to": "Parse",
+        "label": "valid files only"
+      },
+      {
+        "id": "parse-extract",
+        "from": "Parse",
+        "to": "Extract",
+        "label": "text"
+      },
+      {
+        "id": "extract-facts",
+        "from": "Extract",
+        "to": "Facts",
+        "label": "values, citations"
+      },
+      {
+        "id": "parse-passages",
+        "from": "Parse",
+        "to": "Passages",
+        "label": "pieces"
+      },
+      {
+        "id": "register-passages",
+        "from": "Register",
+        "to": "Passages",
+        "label": "status, date, readers"
+      },
+      {
+        "id": "passages-index",
+        "from": "Passages",
+        "to": "Index",
+        "label": "sync on release"
+      },
+      {
+        "id": "search-index",
+        "from": "Search",
+        "to": "Index",
+        "label": "query + filters"
+      },
+      {
+        "id": "agent-search",
+        "from": "Agent",
+        "to": "Search",
+        "label": "find page"
+      },
+      {
+        "id": "agent-uc",
+        "from": "Agent",
+        "to": "UC",
+        "label": "read as the person"
+      },
+      {
+        "id": "genie-uc",
+        "from": "Genie",
+        "to": "UC",
+        "label": "read as the person"
+      },
+      {
+        "id": "uc-parts",
+        "from": "UC",
+        "to": "Parts",
+        "label": "rows, columns allowed"
+      },
+      {
+        "id": "uc-facts",
+        "from": "UC",
+        "to": "Facts",
+        "label": "rows allowed"
+      },
+      {
+        "id": "uc-reports",
+        "from": "UC",
+        "to": "Reports",
+        "label": "files allowed"
+      },
+      {
+        "id": "agent-gateway",
+        "from": "Agent",
+        "to": "Gateway",
+        "label": "model call"
+      },
+      {
+        "id": "gateway-llm",
+        "from": "Gateway",
+        "to": "LLM",
+        "label": "limited, logged"
+      },
+      {
+        "id": "extract-gateway",
+        "from": "Extract",
+        "to": "Gateway",
+        "label": "counted"
+      },
+      {
+        "id": "agent-tool",
+        "from": "Agent",
+        "to": "Tool",
+        "label": "ship, part, report"
+      },
+      {
+        "id": "tool-sap",
+        "from": "Tool",
+        "to": "SAP",
+        "label": "check now"
+      },
+      {
+        "id": "tool-drafts",
+        "from": "Tool",
+        "to": "Drafts",
+        "label": "save draft"
+      },
+      {
+        "id": "drafts-confirm",
+        "from": "Drafts",
+        "to": "Confirm",
+        "label": "show with page"
+      },
+      {
+        "id": "fitter-confirm",
+        "from": "Fitter",
+        "to": "Confirm",
+        "label": "press or not"
+      },
+      {
+        "id": "confirm-sap",
+        "from": "Confirm",
+        "to": "SAP",
+        "label": "one purchase request"
+      },
+      {
+        "id": "agent-trace",
+        "from": "Agent",
+        "to": "Trace",
+        "label": "every step"
+      },
+      {
+        "id": "cases-judge",
+        "from": "Cases",
+        "to": "Judge",
+        "label": "known answers"
+      },
+      {
+        "id": "trace-judge",
+        "from": "Trace",
+        "to": "Judge",
+        "label": "runs"
+      },
+      {
+        "id": "foreman-cases",
+        "from": "Foreman",
+        "to": "Cases",
+        "label": "limits per mistake"
+      },
+      {
+        "id": "judge-foreman",
+        "from": "Judge",
+        "to": "Foreman",
+        "label": "verdicts, counts"
+      }
+    ],
+    "types": [
+      {
+        "id": "documents",
+        "label": "Documents",
+        "nodes": [
+          "Reports",
+          "Register",
+          "Parse",
+          "Extract",
+          "Facts",
+          "Passages",
+          "Index",
+          "Search"
+        ]
+      },
+      {
+        "id": "agent",
+        "label": "Agent",
+        "nodes": [
+          "Chat",
+          "Genie",
+          "Agent",
+          "Gateway"
+        ]
+      },
+      {
+        "id": "limits",
+        "label": "Limits",
+        "nodes": [
+          "UC",
+          "Tool",
+          "Drafts",
+          "Confirm"
+        ]
+      },
+      {
+        "id": "proof",
+        "label": "Proof",
+        "nodes": [
+          "Cases",
+          "Judge",
+          "Trace"
+        ]
+      }
+    ]
+  }
+}

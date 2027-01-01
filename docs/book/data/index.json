@@ -457,6 +457,27 @@
       ]
     },
     {
+      "id": "building-on-databricks",
+      "name": "Building on Databricks",
+      "datasets": [
+        {
+          "id": "databricks-data-pipeline",
+          "name": "Nightly Data Products (Lakeflow + Unity Catalog)",
+          "path": "data/databricks-data-pipeline/interview.json"
+        },
+        {
+          "id": "databricks-forecast-app",
+          "name": "Crossing Forecast & Quay App (MLflow + Lakebase)",
+          "path": "data/databricks-forecast-app/interview.json"
+        },
+        {
+          "id": "databricks-maintenance-agent",
+          "name": "Governed Maintenance Agent (Genie + AI Search)",
+          "path": "data/databricks-maintenance-agent/interview.json"
+        }
+      ]
+    },
+    {
       "id": "embedded-and-firmware",
       "name": "Embedded & Firmware",
       "datasets": [

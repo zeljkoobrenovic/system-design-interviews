@@ -1,0 +1,3321 @@
+{
+  "title": "Nightly Data Products on Databricks — System Design",
+  "description": "Design the pipeline that turns bookings from an operational database into tables and numbers that several departments trust, built on Lakeflow, Delta tables, Unity Catalog, metric views and SQL warehouses. The themes are deletions in change capture, declarative pipelines, quarantine, written promises, one definition per number, routes around the catalog, one path to production and repair by strangers. Based on the fictional Vessmark Ferries from the book 'DATABRICKS: Architecting Data, AI and Applications on Databricks' Platform'; product behaviour is as documented for Azure Databricks in December 2026.",
+  "requirementsDiagram": [
+    "graph LR",
+    "  Copy[Complete copy]",
+    "  Clean[Clean, promised tables]",
+    "  Mean[One meaning per number]",
+    "  Read[Right reader, known age]",
+    "  Repair[Repairable by anyone]",
+    "  Copy --> Clean",
+    "  Clean --> Mean",
+    "  Mean --> Read",
+    "  Clean --> Repair"
+  ],
+  "capacityDiagram": [
+    "graph LR",
+    "  Book[~1.4k lorries a day]",
+    "  Raw[Copy from 00:10]",
+    "  Clean[Cleaned by 01:30]",
+    "  Use[Forecast at 02:00]",
+    "  Report[Reports at 05:00]",
+    "  Book --> Raw",
+    "  Raw --> Clean",
+    "  Clean --> Use",
+    "  Clean --> Report"
+  ],
+  "requirements": {
+    "functional": [
+      "Copy bookings nightly, including cancellations, and bring in customer, finance and file data.",
+      "Clean, join and sum them into tables that other teams read.",
+      "Keep rows that break a rule where somebody can repair them.",
+      "Give each shared number one definition across dashboards, Power BI and notebooks.",
+      "Show personal data only to those allowed, and delete a person on request.",
+      "Release changes through review, and repair a failed night without the author."
+    ],
+    "nonFunctional": [
+      "Cleaned bookings ready by 01:30, with everything saved before midnight.",
+      "No silent loss: a missing cancellation, a dropped row or an old table must be visible.",
+      "No unattended work runs under a person's name.",
+      "A change of definition reaches every copy within a day, or is reported.",
+      "Any engineer on duty can repair any supported job.",
+      "Cost is explained per piece of work, including the hours of people."
+    ]
+  },
+  "capacity": [
+    {
+      "label": "Lorries",
+      "value": "520,000 / year",
+      "note": "~1,400 a day; seven years is only ~3.6M rows"
+    },
+    {
+      "label": "Passengers and cars",
+      "value": "3.4M and 780,000 / year",
+      "note": "~9,300 and ~2,100 a day"
+    },
+    {
+      "label": "Crossings",
+      "value": "7,600 / year",
+      "note": "~21 a day on 7 routes"
+    },
+    {
+      "label": "What this means",
+      "value": "Small data",
+      "note": "Volume never decides the design; completeness, meaning and ownership do"
+    },
+    {
+      "label": "Night window",
+      "value": "00:10 to 01:30",
+      "note": "Copy, compare keys, clean; the forecast starts at 02:00"
+    },
+    {
+      "label": "Platform cost",
+      "value": "~$4,800 a week",
+      "note": "List price, whole platform, without the small lines or people's hours"
+    },
+    {
+      "label": "People's hours",
+      "value": "79 h in two weeks",
+      "note": "46 h for 190 pieces in supported ways, 33 h for 22 exceptions"
+    },
+    {
+      "label": "Retention",
+      "value": "7 days of table history, 395 days of system tables",
+      "note": "Defaults; run pages are kept for 60 days"
+    }
+  ],
+  "api": [
+    {
+      "method": "POST",
+      "path": "/api/2.2/jobs/run-now",
+      "description": "Start a job from outside exactly once per business event.",
+      "request": "{ job_id, idempotency_token: \"bank-file-2026-11-03\", job_parameters }",
+      "response": "{ run_id } (launched, not finished)"
+    },
+    {
+      "method": "POST",
+      "path": "/api/2.2/jobs/runs/repair",
+      "description": "Repeat failed tasks of one run with its original parameters.",
+      "request": "{ run_id, rerun_all_failed_tasks: true }",
+      "response": "{ repair_id }"
+    },
+    {
+      "method": "POST",
+      "path": "/api/2.0/sql/statements",
+      "description": "Ask a metric view through a warehouse.",
+      "request": "{ warehouse_id, statement: \"SELECT route, MEASURE(on_time_share) ... GROUP BY route\" }",
+      "response": "{ status, result }"
+    },
+    {
+      "method": "POST",
+      "path": "Power BI: /datasets/{id}/executeQueries",
+      "description": "Ask the published copy the same question.",
+      "request": "{ queries: [ { query: \"EVALUATE SUMMARIZECOLUMNS(...)\" } ] }",
+      "response": "{ results: [ { tables } ] }"
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/2.1/unity-catalog/permissions/{type}/{name}",
+      "description": "Grant a group rights on a catalog or schema.",
+      "request": "{ changes: [ { principal, add: [ SELECT ] } ] }",
+      "response": "{ privilege_assignments }"
+    }
+  ],
+  "dataModel": [
+    {
+      "name": "lorry_booking",
+      "note": "Silver: one row is one lorry on one crossing.",
+      "fields": [
+        {
+          "name": "booking_id",
+          "type": "bigint PK"
+        },
+        {
+          "name": "crossing_id",
+          "type": "varchar"
+        },
+        {
+          "name": "haulier_id",
+          "type": "bigint"
+        },
+        {
+          "name": "length_m",
+          "type": "decimal"
+        },
+        {
+          "name": "cancelled",
+          "type": "boolean"
+        },
+        {
+          "name": "changed_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "loaded_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "lorry_quarantine",
+      "note": "Rows that broke a rule, with the reason.",
+      "fields": [
+        {
+          "name": "booking_id",
+          "type": "bigint PK"
+        },
+        {
+          "name": "broken_rule",
+          "type": "varchar"
+        },
+        {
+          "name": "contact",
+          "type": "varchar"
+        },
+        {
+          "name": "first_seen",
+          "type": "date"
+        },
+        {
+          "name": "closed_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "sales_by_crossing",
+      "note": "Gold, with its own completeness flag.",
+      "fields": [
+        {
+          "name": "crossing_id",
+          "type": "varchar"
+        },
+        {
+          "name": "product_group",
+          "type": "varchar"
+        },
+        {
+          "name": "amount_eur",
+          "type": "decimal"
+        },
+        {
+          "name": "complete",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "definition_copy",
+      "note": "Every place that holds a copy of a shared formula.",
+      "fields": [
+        {
+          "name": "measure",
+          "type": "varchar PK"
+        },
+        {
+          "name": "place",
+          "type": "varchar PK"
+        },
+        {
+          "name": "owner",
+          "type": "varchar"
+        },
+        {
+          "name": "last_equal_on",
+          "type": "date"
+        }
+      ]
+    },
+    {
+      "name": "deletion_request",
+      "note": "Customer numbers only, never names.",
+      "fields": [
+        {
+          "name": "customer_no",
+          "type": "bigint PK"
+        },
+        {
+          "name": "requested_on",
+          "type": "date"
+        },
+        {
+          "name": "table_results",
+          "type": "variant"
+        },
+        {
+          "name": "verified_on",
+          "type": "date"
+        }
+      ]
+    },
+    {
+      "name": "way_register",
+      "note": "Supported ways and signed exceptions.",
+      "fields": [
+        {
+          "name": "way_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "owner",
+          "type": "varchar"
+        },
+        {
+          "name": "second_person",
+          "type": "varchar"
+        },
+        {
+          "name": "payer",
+          "type": "varchar"
+        },
+        {
+          "name": "review_on",
+          "type": "date"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "naive",
+      "title": "1. Naive: A Chain of Notebooks Started by the Clock (the baseline)",
+      "description": [
+        "One notebook copies the bookings at midnight. A second, written in another language, cleans them at one. A third joins them at two. Each was scheduled by its author with a button and runs under its author's name.",
+        "It works for two years. Then an engineer leaves, the account is removed in a yearly clean-up, and the next run of the second step fails. For three days the quay plans without a forecast and 61 lorries stay behind.",
+        "Nothing was wrong with the data or the code. The work depended on a person's account, on an order that existed only as start times, and on knowledge that had left the building.",
+        "Keep the good part: a few lines of code produced a useful table within a week. The rest of the design supplies what was missing, which is complete copies, rules about bad rows, one meaning per number, a name for the work, and a way for a stranger to repair it."
+      ],
+      "view": {
+        "nodes": [
+          "BookingDB",
+          "Bronze",
+          "Silver",
+          "Gold",
+          "BI",
+          "Staff"
+        ],
+        "links": [
+          "bi-staff",
+          {
+            "from": "BookingDB",
+            "to": "Bronze",
+            "label": "notebook, 00:00"
+          },
+          {
+            "from": "Bronze",
+            "to": "Silver",
+            "label": "notebook, 01:00"
+          },
+          {
+            "from": "Silver",
+            "to": "Gold",
+            "label": "notebook, 02:00"
+          },
+          {
+            "from": "Gold",
+            "to": "BI",
+            "label": "import at 05:00"
+          }
+        ],
+        "caption": "Three notebooks run at 00:00, 01:00 and 02:00 under their authors' names.",
+        "highlight": [
+          "Bronze",
+          "Silver",
+          "Gold"
+        ]
+      },
+      "decisionPrompt": "All three notebooks are correct. Name three things outside the code that can stop or falsify tonight's result.",
+      "whyNow": [
+        "Seeing correct code fail shows which responsibilities the platform and the team have to take over."
+      ],
+      "concepts": [
+        {
+          "term": "Run-as identity",
+          "definition": "The account whose rights a job uses while nobody is watching.",
+          "whyItMatters": "A job in a person's name can fail when that account is removed.",
+          "example": "Databricks says such a job 'might fail'. Waiting to find out is not a plan."
+        },
+        {
+          "term": "Implicit ordering",
+          "definition": "Steps that follow each other only because their start times do.",
+          "whyItMatters": "A late step is invisible to the next one, which reads yesterday's table without an error.",
+          "example": "In October a sum started at 00:45 instead of 01:45, because its clock ran in UTC."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Speed of the first result vs. cost of keeping it",
+          "description": "Scheduling a notebook takes one click. Owning it takes years.",
+          "chosen": "Let trials run as notebooks, and move work into the path of step 7 before anybody relies on it."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Blaming the tool.",
+          "why": "A notebook can run unattended for years if version, identity, packages and checks no longer come from its author.",
+          "instead": "Fix those four things first. Rewriting it as a program is optional."
+        }
+      ],
+      "recap": {
+        "before": "Numbers typed by hand.",
+        "after": "Tables filled every night.",
+        "newRisk": "The chain depends on people, clocks and luck."
+      }
+    },
+    {
+      "id": "ingest",
+      "title": "2. Copy the Bookings, Including the Ones That Disappear",
+      "description": [
+        "The booking system deletes cancelled bookings. A query that asks 'what has changed since yesterday?' gets an honest answer that never mentions them. Four lorries cancelled on Friday were still in a trial copy on Monday, without any error.",
+        "Only two things know about a deletion: the database log, and a comparison of all keys. The copy job therefore fetches changed rows first and the list of keys second. In the other order, a booking made between the two steps would be marked as cancelled.",
+        "Put a brake on it. If the connection breaks and only half the keys arrive, half of all lorries look cancelled. The job counts first and stops above a believable share.",
+        "Everything else uses managed connectors: Salesforce by sign-in, SAP through a share, files through Auto Loader. Approve them source by source, by release stage, by how they notice deleted rows, and by the work they leave to the source's owner."
+      ],
+      "options": [
+        {
+          "name": "Changed rows, then a key comparison (default, until the log connector is generally available)",
+          "description": "A company-written job merges changes and marks missing keys as cancelled, with a limit.",
+          "pros": [
+            "Finds deletions without touching the source's configuration.",
+            "Cancelled bookings stay visible as 'cancelled'."
+          ],
+          "cons": [
+            "Code of your own, so it needs an owner, tests and an end date.",
+            "Reads every key each night, and sees only the last state of a row."
+          ],
+          "view": {
+            "nodes": [
+              "BookingDB",
+              "Copy",
+              "Apps",
+              "Files",
+              "Connect",
+              "Bronze"
+            ],
+            "links": [
+              "db-copy",
+              "apps-connect",
+              "files-connect",
+              "copy-bronze",
+              "connect-bronze"
+            ],
+            "caption": "The copy job asks the database twice; managed connectors bring the other sources.",
+            "highlight": [
+              "Copy"
+            ]
+          }
+        },
+        {
+          "name": "Managed connector on the database log",
+          "description": "A gateway reads the log through a replication slot and applies inserts, updates and deletes.",
+          "pros": [
+            "Deletes arrive like any other change.",
+            "Little load on the tables, and many changes a day are fine."
+          ],
+          "cons": [
+            "Public Preview for PostgreSQL in December 2026.",
+            "A forgotten slot keeps the log for ever and can fill the source's disk.",
+            "Tables need a primary key or full replica identity."
+          ],
+          "view": {
+            "nodes": [
+              "BookingDB",
+              "CDC",
+              "Apps",
+              "Files",
+              "Connect",
+              "Bronze"
+            ],
+            "links": [
+              "db-cdc",
+              "apps-connect",
+              "files-connect",
+              "cdc-bronze",
+              "connect-bronze"
+            ],
+            "caption": "The gateway runs without a pause and continues from its position in the log.",
+            "highlight": [
+              "CDC"
+            ]
+          }
+        },
+        {
+          "name": "Managed query-based connector",
+          "description": "Databricks asks for rows whose 'last changed' has risen.",
+          "pros": [
+            "No code, and generally available."
+          ],
+          "cons": [
+            "Blind to deleted rows unless the Beta deletion tracking is switched on.",
+            "Rows with an empty 'last changed' are never copied."
+          ],
+          "view": {
+            "nodes": [
+              "BookingDB",
+              "Apps",
+              "Files",
+              "Connect",
+              "Bronze"
+            ],
+            "links": [
+              "apps-connect",
+              "files-connect",
+              "connect-bronze",
+              {
+                "from": "BookingDB",
+                "to": "Connect",
+                "label": "changed rows only"
+              }
+            ],
+            "caption": "Right for the register of hauliers, where closed firms are marked and never deleted.",
+            "highlight": [
+              "Connect"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "A lorry is cancelled on Friday by deleting its row. On Monday it is still in your copy. Where was the cancellation all that time?",
+      "whyNow": [
+        "Every later number counts these rows, so a silent surplus here becomes a wrong deck plan later."
+      ],
+      "concepts": [
+        {
+          "term": "Change data capture",
+          "definition": "Reading a database's log of changes instead of its tables.",
+          "whyItMatters": "The log is the only place where a deletion is written down.",
+          "example": "PostgreSQL records a deleted row as little more than its primary key."
+        },
+        {
+          "term": "Replication slot",
+          "definition": "A bookmark that makes the database keep its log until a reader has read it.",
+          "whyItMatters": "It knows nothing about whether the reader still exists.",
+          "example": "At 4 GB of log a day, a slot forgotten for two months keeps about 244 GB."
+        },
+        {
+          "term": "Plausibility brake",
+          "definition": "A limit on how much one run may change before a person has looked.",
+          "whyItMatters": "An empty source list and a mass cancellation look the same to a program.",
+          "example": "Stop if more than 5% of open bookings would be marked (the share is an assumption)."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Managed connector vs. own code",
+          "description": "A connector removes code and adds a dependency on its release stage.",
+          "chosen": "Use connectors wherever they fit. Keep one signed exception for bookings, with an owner and the date 30 June 2027."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Judging a connector by whether it loads.",
+          "why": "All three ways load. They differ in what they never mention.",
+          "instead": "Test each source with a new, a changed and a deleted row before approving it."
+        },
+        {
+          "trap": "Accepting corrected files under the old name.",
+          "why": "Auto Loader knows a file by its path. Once read, a correction under the same name is skipped.",
+          "instead": "Ask the supplier for new names, or allow overwrites and remove the doubles yourself."
+        }
+      ],
+      "flows": [
+        {
+          "name": "A night copy with a brake",
+          "note": "Rows first, keys second, and a count before anything is marked.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Jobs",
+                "label": "Lakeflow Jobs"
+              },
+              {
+                "id": "Copy",
+                "label": "Bookings Copy Job"
+              },
+              {
+                "id": "BookingDB",
+                "label": "Booking Database (PostgreSQL)"
+              },
+              {
+                "id": "Bronze",
+                "label": "Raw Tables (bronze)"
+              },
+              {
+                "id": "Engineer",
+                "label": "Engineer on Duty"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Jobs",
+                "to": "Copy",
+                "arrow": "->>",
+                "label": "start at 00:10"
+              },
+              {
+                "from": "Copy",
+                "to": "BookingDB",
+                "arrow": "->>",
+                "label": "rows changed since last run"
+              },
+              {
+                "from": "Copy",
+                "to": "Bronze",
+                "arrow": "->>",
+                "label": "merge by booking number"
+              },
+              {
+                "from": "Copy",
+                "to": "BookingDB",
+                "arrow": "->>",
+                "label": "all booking numbers"
+              },
+              {
+                "type": "alt",
+                "label": "missing share is believable",
+                "messages": [
+                  {
+                    "from": "Copy",
+                    "to": "Bronze",
+                    "arrow": "->>",
+                    "label": "mark missing bookings as cancelled"
+                  },
+                  {
+                    "from": "Copy",
+                    "to": "Jobs",
+                    "arrow": "-->>",
+                    "label": "done, with counts"
+                  }
+                ],
+                "else": {
+                  "label": "half the list is missing",
+                  "messages": [
+                    {
+                      "from": "Copy",
+                      "to": "Jobs",
+                      "arrow": "-->>",
+                      "label": "stop, nothing marked"
+                    },
+                    {
+                      "from": "Jobs",
+                      "to": "Engineer",
+                      "arrow": "->>",
+                      "label": "message with the counts"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Copy"
+          ]
+        }
+      ],
+      "recap": {
+        "before": "A copy that only ever grew.",
+        "after": "A copy that also knows what has gone.",
+        "newRisk": "The rows are complete, but still raw."
+      },
+      "view": {
+        "nodes": [
+          "BookingDB",
+          "Copy",
+          "Apps",
+          "Files",
+          "Connect",
+          "Bronze"
+        ],
+        "links": [
+          "db-copy",
+          "apps-connect",
+          "files-connect",
+          "copy-bronze",
+          "connect-bronze"
+        ],
+        "caption": "The copy job asks the database twice; managed connectors bring the other sources.",
+        "highlight": [
+          "Copy"
+        ]
+      },
+      "probeLinks": [
+        "dbx-query-connector",
+        "dbx-pg-limits",
+        "dbx-pg-maintenance",
+        "pg-logical-decoding",
+        "dbx-autoloader-faq"
+      ]
+    },
+    {
+      "id": "transform",
+      "title": "3. Prepare Tables the Most Managed Way That Fits",
+      "description": [
+        "Cleaning and joining is where most ways of working pile up. Databricks documents many for one nightly transformation, and each can fill the same table. They differ in who can repair them, who runs the machines and how long they will last.",
+        "Make a declarative pipeline in SQL the ordinary way. You state which tables you want, and the platform derives order, retries and partial updates. Work that must control its own steps goes into a Python job instead.",
+        "The price is visibility. For each materialized view a planner chooses between updating the changes and calculating everything again. Both give the same rows, so nobody notices when the choice flips.",
+        "It flipped in October. Another team began to replace its list of hauliers each night instead of changing it line by line. Seven years of bookings were recalculated nightly and the pipeline cost four times as much. One line in the event log said so for 28 days."
+      ],
+      "options": [
+        {
+          "name": "Declarative pipeline in SQL (default)",
+          "description": "Streaming tables and materialized views, run on a schedule on serverless machines.",
+          "pros": [
+            "Order, retries and partial updates are not your code.",
+            "Everybody who knows SQL can read and repair it."
+          ],
+          "cons": [
+            "Full recalculation can return silently.",
+            "Engine upgrades come on the platform's calendar."
+          ],
+          "view": {
+            "nodes": [
+              "Bronze",
+              "Pipe",
+              "Silver",
+              "Gold",
+              "Watch"
+            ],
+            "links": [
+              "bronze-pipe",
+              "pipe-silver",
+              "silver-gold",
+              "pipe-watch"
+            ],
+            "caption": "The pipeline declares both layers, and its event log records how each table was calculated.",
+            "highlight": [
+              "Pipe"
+            ]
+          }
+        },
+        {
+          "name": "Python in Lakeflow Jobs",
+          "description": "Code from a repository, deployed as a bundle, for what SQL cannot express.",
+          "pros": [
+            "Full control over steps and libraries.",
+            "Unit tests run on a laptop."
+          ],
+          "cons": [
+            "Incremental logic, retries and idempotency are yours.",
+            "Undeclared packages break at a runtime upgrade."
+          ],
+          "view": {
+            "nodes": [
+              "Bronze",
+              "PyJob",
+              "Silver",
+              "Gold",
+              "Jobs",
+              "Watch"
+            ],
+            "links": [
+              "bronze-py",
+              "py-silver",
+              "silver-gold",
+              "jobs-watch",
+              {
+                "from": "Jobs",
+                "to": "PyJob",
+                "label": "run task"
+              }
+            ],
+            "caption": "A tested program fills the tables and is responsible for its own repeats.",
+            "highlight": [
+              "PyJob"
+            ]
+          }
+        },
+        {
+          "name": "dbt project",
+          "description": "SQL models with tests and documentation, run as a job task.",
+          "pros": [
+            "Portable: the same models run on other platforms.",
+            "Familiar to many analysts."
+          ],
+          "cons": [
+            "A second toolchain with its own versions and experts.",
+            "Worth adding only if a project already exists or several platforms share models."
+          ],
+          "view": {
+            "nodes": [
+              "Bronze",
+              "Dbt",
+              "Silver",
+              "Gold",
+              "Jobs",
+              "Watch"
+            ],
+            "links": [
+              "bronze-dbt",
+              "dbt-silver",
+              "silver-gold",
+              "jobs-watch",
+              {
+                "from": "Jobs",
+                "to": "Dbt",
+                "label": "run task"
+              }
+            ],
+            "caption": "A dbt task builds the models in dependency order.",
+            "highlight": [
+              "Dbt"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "The pipeline's numbers are right and its cost has quadrupled. Nobody changed the pipeline. Where do you look?",
+      "whyNow": [
+        "With a complete raw copy, the shape of the work is decided here and then repeated by every team."
+      ],
+      "concepts": [
+        {
+          "term": "Way of working",
+          "definition": "One combination of tool, language, machine and path to production for one kind of work.",
+          "whyItMatters": "Each way a company uses has to be staffed, secured, paid for and one day replaced.",
+          "example": "Vessmark counted 312 pieces of work built in 17 ways, four of them known to one person each."
+        },
+        {
+          "term": "Incremental refresh",
+          "definition": "Updating a materialized view from the changes in its sources.",
+          "whyItMatters": "It saves most of the cost, and it depends on how other people write their tables.",
+          "example": "COMPLETE_RECOMPUTE in the planning event means everything was calculated again."
+        },
+        {
+          "term": "AUTO CDC",
+          "definition": "A clause that applies a list of changes in a stated order.",
+          "whyItMatters": "Changes can arrive out of order, and the last to arrive is not the latest.",
+          "example": "SEQUENCE BY change_no puts a late 'basic contract' before the 'deleted' that followed it."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Managed vs. controlled",
+          "description": "Declarative tools take over the steps and the right to decide about them.",
+          "chosen": "Follow the SQL pipeline by default, stretch it with one Python file where SQL ends, and sign an exception for the rest."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Replacing a source table every night because it is small.",
+          "why": "The new table has a new identity, so every view that reads it is calculated in full.",
+          "instead": "Use MERGE with a condition that leaves unchanged rows untouched."
+        },
+        {
+          "trap": "Pressing Full Refresh on a streaming table.",
+          "why": "It empties the table and reads what the source still has. History the source has lost is gone here too.",
+          "instead": "Set pipelines.reset.allowed to false on tables that hold what their source no longer has."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "Seven years of bookings recalculated each night.",
+          "mitigation": "Alarm on the plan changing and on running time, and consider the strict refresh policy after testing it."
+        },
+        {
+          "issue": "A hand-tuned cluster that nobody tunes any more.",
+          "mitigation": "Use serverless unless a named person tunes the cluster or a documented limit forbids it."
+        }
+      ],
+      "deepDives": [
+        {
+          "title": "Find the night the plan changed",
+          "points": [
+            "Read planning_information events from the pipeline event log.",
+            "Compare each night's technique with the previous night's by flow.",
+            "QUERY_FINGERPRINT_CHANGED can mean a changed query, a platform release, or a neighbour who replaced a source table.",
+            "The event log is best effort, so a missing line proves nothing."
+          ]
+        }
+      ],
+      "recap": {
+        "before": "Three languages in one chain.",
+        "after": "One ordinary way, with a documented opening and a signed exception.",
+        "newRisk": "The tables fill themselves, including with rows that make no sense."
+      },
+      "view": {
+        "nodes": [
+          "Bronze",
+          "Pipe",
+          "Silver",
+          "Gold",
+          "Watch"
+        ],
+        "links": [
+          "bronze-pipe",
+          "pipe-silver",
+          "silver-gold",
+          "pipe-watch"
+        ],
+        "caption": "The pipeline declares both layers, and its event log records how each table was calculated.",
+        "highlight": [
+          "Pipe"
+        ]
+      },
+      "probeLinks": [
+        "dbx-incremental",
+        "dbx-auto-cdc"
+      ]
+    },
+    {
+      "id": "quality",
+      "title": "4. Decide Where a Bad Row Goes",
+      "description": [
+        "At one in the morning a lorry without a length arrives. What the quay finds at four depends less on whether there is a check than on where the row goes when it fails.",
+        "A constraint refuses the whole write, so the table keeps yesterday's list and looks healthy. An expectation that warns lets the row in. One that drops removes it and leaves a number in a log. Only a quarantine keeps a usable list and a row that somebody can repair.",
+        "So use two layers. Rules that every row must meet live on the table as constraints, where they outlast the tool that writes it. Before the write, the pipeline separates bad rows into a table of their own, and the booking office calls those customers from seven.",
+        "Be careful with empty values. 'length > 0' is not false for an empty length, it is unknown. Split by that expression alone and the row lands in neither table, which is the very case the quarantine was built for."
+      ],
+      "options": [
+        {
+          "name": "Quarantine before, constraint on the table (default)",
+          "description": "Split rows explicitly, and let the table refuse whatever slips through.",
+          "pros": [
+            "The list is complete and the bad rows have a reader.",
+            "The rule survives when the work moves to another tool."
+          ],
+          "cons": [
+            "Somebody has to own the quarantine table.",
+            "A constraint violation stops the whole write."
+          ],
+          "view": {
+            "nodes": [
+              "Bronze",
+              "Pipe",
+              "Silver",
+              "Quar",
+              "BookOffice",
+              "BookingDB",
+              "UC"
+            ],
+            "links": [
+              "bronze-pipe",
+              "pipe-silver",
+              "pipe-quar",
+              "quar-office",
+              "office-db",
+              "uc-silver",
+              "uc-bronze"
+            ],
+            "caption": "Good rows go on, bad rows go to people, and a repaired booking returns through the source.",
+            "highlight": [
+              "Quar"
+            ]
+          }
+        },
+        {
+          "name": "Expectations in the pipeline only",
+          "description": "Warn, drop or fail inside the pipeline definition.",
+          "pros": [
+            "A line of SQL per rule, with counts in the event log."
+          ],
+          "cons": [
+            "'Drop' keeps the number and loses the row.",
+            "The rule is lost when the table is built another way."
+          ],
+          "view": {
+            "nodes": [
+              "Bronze",
+              "Pipe",
+              "Silver",
+              "Watch"
+            ],
+            "links": [
+              "bronze-pipe",
+              "pipe-silver",
+              "pipe-watch"
+            ],
+            "caption": "The pipeline counts failures, and nobody can call the customer.",
+            "highlight": [
+              "Pipe",
+              "Watch"
+            ]
+          }
+        },
+        {
+          "name": "Monitoring only",
+          "description": "Let everything in and watch freshness, volume and profiles.",
+          "pros": [
+            "Finds what nobody thought to ask."
+          ],
+          "cons": [
+            "It reports after the ship has been loaded.",
+            "Counts rows, so a lorry without a length looks complete."
+          ],
+          "view": {
+            "nodes": [
+              "Bronze",
+              "Pipe",
+              "Silver",
+              "Gold",
+              "UC",
+              "Watch"
+            ],
+            "links": [
+              "bronze-pipe",
+              "pipe-silver",
+              "silver-gold",
+              "uc-silver",
+              "uc-gold",
+              "uc-bronze",
+              "pipe-watch",
+              "uc-watch"
+            ],
+            "caption": "Anomaly detection learns how many rows are usual and flags a short night.",
+            "highlight": [
+              "Watch"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "Four of tonight's 103 lorries have no length. What should the quay see at four in the morning, and who should see the four?",
+      "whyNow": [
+        "Readers are about to build on these tables, and a list that looks right is trusted."
+      ],
+      "concepts": [
+        {
+          "term": "Quarantine",
+          "definition": "A table for rows that failed a rule, with the reason.",
+          "whyItMatters": "It separates 'we cannot use this' from 'this never happened'.",
+          "example": "Four lorries without a length, with the phone number of the haulier."
+        },
+        {
+          "term": "Three-valued logic",
+          "definition": "In SQL a comparison with an empty value is neither true nor false.",
+          "whyItMatters": "Each kind of check treats 'unknown' differently.",
+          "example": "coalesce(length_m > 0, false) turns unknown into a clear no."
+        },
+        {
+          "term": "Anomaly detection",
+          "definition": "Learned expectations for freshness and volume on a whole schema.",
+          "whyItMatters": "It notices what no rule was written for.",
+          "example": "On a holiday it flagged the list as incomplete. That was a false alarm with a good reason."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Refuse vs. continue",
+          "description": "Refusing protects the table and leaves the reader with yesterday.",
+          "chosen": "Continue with good rows, hold bad ones visibly, and refuse only what would corrupt the table."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Moving a job without its checks.",
+          "why": "An old notebook stopped at a missing length. Its successor did not, and two lorries stayed on the quay.",
+          "instead": "List the checks as part of the work before you move it, and break each one on purpose afterwards."
+        },
+        {
+          "trap": "Cutting both lists from the live table.",
+          "why": "If a length is typed in between two writes, one lorry stands on both lists.",
+          "instead": "Take one snapshot first and split that."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "The pipeline refuses the whole write at 01:20",
+          "expectedBehavior": "Yesterday's table stays. Readers see its date and the engineer gets a message.",
+          "mitigation": "Quarantine before the constraint, and show the data's own date on every list."
+        },
+        {
+          "scenario": "Quarantine grows from 4 rows to 400 in one night",
+          "expectedBehavior": "The night continues and the morning list is marked as incomplete.",
+          "mitigation": "Alarm on the share of quarantined rows. A new booking form is the likely cause."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "Large hauliers start booking through their own software instead of the web form",
+          "detection": "Share of bookings that arrive by other doors, and growth of the quarantine table",
+          "attractor": "The booking form stops being the place where data is made complete. Partners send whatever their systems know, in their own words.",
+          "business": "Accept partner bookings without letting them empty the morning list.",
+          "residue": "Rules live on the table and bad rows have a named reader, so a new door changes the volume of repairs and not the design. One Python file reads lengths from free text.",
+          "components": [
+            "Pipe",
+            "Quar",
+            "Silver",
+            "BookOffice"
+          ],
+          "group": "Customers"
+        }
+      ],
+      "recap": {
+        "before": "Bad rows travelled unnoticed.",
+        "after": "A complete list, and bad rows with a reader.",
+        "newRisk": "The table is right. What exactly does it promise?"
+      },
+      "view": {
+        "nodes": [
+          "Bronze",
+          "Pipe",
+          "Silver",
+          "Quar",
+          "BookOffice",
+          "BookingDB",
+          "UC"
+        ],
+        "links": [
+          "bronze-pipe",
+          "pipe-silver",
+          "pipe-quar",
+          "quar-office",
+          "office-db",
+          "uc-silver",
+          "uc-bronze"
+        ],
+        "caption": "Good rows go on, bad rows go to people, and a repaired booking returns through the source.",
+        "highlight": [
+          "Quar"
+        ]
+      },
+      "probeLinks": [
+        "dbx-expectations",
+        "dbx-expectation-patterns",
+        "dbx-constraints"
+      ]
+    },
+    {
+      "id": "promise",
+      "title": "4a. Write the Promise Beside the Table",
+      "description": [
+        "Layers named bronze, silver and gold say where a table stands, not what a reader may rely on. Two crossings were missing from a sales table one Monday because two ships had delivered their till figures late. The buyers ordered from it and a ship ran out of coffee.",
+        "Write four statements for each table that another team reads: what was checked, when it is ready, who repairs it, and what will not change without notice. Keep them in the table's comment, where they travel with the table.",
+        "The dangerous change is the quiet one. Rename a column and a view fails or a stream stops. Change what the column means, such as counting the drawbar in a lorry's length, and nothing in the platform reacts. Every lorry has simply grown overnight.",
+        "So a new meaning gets a new column, the old one stays for thirty days, and column lineage shows who still reads it."
+      ],
+      "parent": "quality",
+      "view": {
+        "nodes": [
+          "Pipe",
+          "Silver",
+          "Gold",
+          "UC",
+          "Watch",
+          "WH"
+        ],
+        "links": [
+          "pipe-silver",
+          "silver-gold",
+          "gold-wh",
+          "uc-silver",
+          "uc-gold",
+          "uc-wh",
+          "pipe-watch",
+          "uc-watch"
+        ],
+        "caption": "The catalog stores the promise with the table, and lineage shows who reads it.",
+        "highlight": [
+          "UC"
+        ]
+      },
+      "decisionPrompt": "On Monday the column length_m starts to include the drawbar. Which of your checks turns red?",
+      "whyNow": [
+        "Rules protect rows. Readers also need to know age, owner and meaning."
+      ],
+      "concepts": [
+        {
+          "term": "Data contract in four statements",
+          "definition": "Checked, ready, repairs, fixed for 30 days.",
+          "whyItMatters": "It names the duties that no layer name contains.",
+          "example": "'Ready 01:30, with all bookings saved before midnight.'"
+        },
+        {
+          "term": "Semantic change",
+          "definition": "The same column and type with a different meaning.",
+          "whyItMatters": "No schema check can see it.",
+          "example": "Length with and without the drawbar."
+        },
+        {
+          "term": "Completeness flag",
+          "definition": "A column that says whether all expected sources have arrived.",
+          "whyItMatters": "A partial sum looks like a low sum.",
+          "example": "'Sales complete: no' for the two late ships."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Stability vs. tidiness",
+          "description": "Dropping an old column needs column mapping and can break streams and readers.",
+          "chosen": "Leave the old column with the comment 'old, use the other one' unless it does harm."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Trusting that the comment survives.",
+          "why": "The documentation lists what CREATE OR REPLACE TABLE keeps, and the comment is not on the list.",
+          "instead": "Put the comment in the statement that makes the table."
+        },
+        {
+          "trap": "Counting readers only from lineage.",
+          "why": "Lineage covers part of all reads, and only what you may see.",
+          "instead": "Add the readers you know of, such as spreadsheets and outside tools, by hand."
+        }
+      ],
+      "recap": {
+        "before": "Names for layers.",
+        "after": "A written promise per table, with a notice period.",
+        "newRisk": "Two correct tools can still count the same table differently."
+      }
+    },
+    {
+      "id": "define",
+      "title": "5. Define Each Shared Number Once, Then Check Its Copies",
+      "description": [
+        "A customer asks how punctual the ships were in March. The dashboard says 90%, a dbt table 77%, a notebook 84%. Nobody had made a mistake. 'On time' meant at most 15 minutes at arrival, at most 5, or 15 at departure.",
+        "Keep the meaning in the catalog as a metric view: source, fields and measures. Dashboards, notebooks and assistants ask for the measure and never see a formula.",
+        "The catalog cannot make every tool obey. Power BI cannot send the MEASURE function, so publishing rewrites each formula in its own language. The copy is as old as the last publication, and measures that cannot be translated are dropped.",
+        "In December the rule changed from 15 to 10 minutes. The next day one meeting had 84% on one screen and 90% on the other. So list every copy and let a job compare them route by route, because totals can agree while two routes are wrong in opposite directions."
+      ],
+      "options": [
+        {
+          "name": "Metric view plus compared copies (default)",
+          "description": "One definition in Unity Catalog, published to Power BI and checked by a job.",
+          "pros": [
+            "Every Databricks reader gets the same formula.",
+            "A stale copy is found by a program and not in a meeting."
+          ],
+          "cons": [
+            "Somebody must own the publishing job.",
+            "The comparison must notice missing rows as well as different ones."
+          ],
+          "view": {
+            "nodes": [
+              "Gold",
+              "Metric",
+              "WH",
+              "Dash",
+              "BI",
+              "Staff",
+              "Compare"
+            ],
+            "links": [
+              "gold-metric",
+              "metric-wh",
+              "gold-wh",
+              "wh-dash",
+              "wh-bi",
+              "metric-bi",
+              "dash-staff",
+              "bi-staff",
+              "compare-metric",
+              "compare-bi"
+            ],
+            "caption": "The definition is asked directly or published as a copy, and the comparison reads both.",
+            "highlight": [
+              "Metric",
+              "Compare"
+            ]
+          }
+        },
+        {
+          "name": "A finished gold table per number",
+          "description": "Calculate the share in the pipeline and store it.",
+          "pros": [
+            "Works with every tool, including spreadsheets."
+          ],
+          "cons": [
+            "Ratios cannot be summed again: 90% and 50% do not average to the right total.",
+            "Each new grouping needs a new table."
+          ],
+          "view": {
+            "nodes": [
+              "Silver",
+              "Gold",
+              "WH",
+              "Dash",
+              "BI",
+              "Staff"
+            ],
+            "links": [
+              "silver-gold",
+              "gold-wh",
+              "wh-dash",
+              "wh-bi",
+              "dash-staff",
+              "bi-staff"
+            ],
+            "caption": "Tools read a stored percentage and can only show it as it is.",
+            "highlight": [
+              "Gold"
+            ]
+          }
+        },
+        {
+          "name": "A formula in each tool",
+          "description": "Let every report define its own measures.",
+          "pros": [
+            "Fast and familiar for each team."
+          ],
+          "cons": [
+            "Four tools, three answers.",
+            "No list of places to change."
+          ],
+          "view": {
+            "nodes": [
+              "Gold",
+              "WH",
+              "Dash",
+              "BI",
+              "Staff"
+            ],
+            "links": [
+              "gold-wh",
+              "wh-dash",
+              "wh-bi",
+              "dash-staff",
+              "bi-staff"
+            ],
+            "caption": "Each tool counts for itself.",
+            "highlight": [
+              "Dash",
+              "BI"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "Both reports read the same table and show 84% and 90%. What do you compare first?",
+      "whyNow": [
+        "With trusted rows, disagreement now comes from formulas, ages and rights."
+      ],
+      "concepts": [
+        {
+          "term": "Metric view",
+          "definition": "A catalog object that separates measures from the way a question groups them.",
+          "whyItMatters": "Ratios are calculated after grouping, so a total is right as well.",
+          "example": "54 of 60 and 10 of 20 give 80%, not the 70% that averaging would give."
+        },
+        {
+          "term": "Age of an answer",
+          "definition": "When the newest row was loaded, and when somebody last asked.",
+          "whyItMatters": "A stored result opens quickly and can be a day old.",
+          "example": "2,140 against 1,785 lorries: the dashboard showed Sunday noon's result."
+        },
+        {
+          "term": "Lent rights",
+          "definition": "A report published with the author's credentials shows every reader what the author may see.",
+          "whyItMatters": "The API's default is to embed the publisher's credentials.",
+          "example": "Quay staff saw the hauliers' contract discounts."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "One tool vs. one definition",
+          "description": "Moving every report into one tool is expensive and still does not align formulas.",
+          "chosen": "Keep Power BI where people already read. Move the definition, not the readers."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Averaging the percentages that a metric view returned.",
+          "why": "The protection ends where somebody calculates further.",
+          "instead": "Ask for the total from the measure itself."
+        },
+        {
+          "trap": "Comparing totals only.",
+          "why": "Two errors can cancel out.",
+          "instead": "Compare by route with a full outer join, and check that all seven routes were compared."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "The first page at six in the morning takes four minutes because the warehouse was asleep.",
+          "mitigation": "Sort slow answers into start, queue and work before paying for size. Three shared serverless warehouses replaced six classic ones."
+        },
+        {
+          "issue": "Forty people open the same page while a storm stops the ships.",
+          "mitigation": "On classic types an extra cluster arrives after the queue has cleared, so what counts is how many already stand there."
+        }
+      ],
+      "recap": {
+        "before": "Four tools, three answers.",
+        "after": "One definition, and a list of copies under comparison.",
+        "newRisk": "Everyone gets the same number, including some who should not."
+      },
+      "view": {
+        "nodes": [
+          "Gold",
+          "Metric",
+          "WH",
+          "Dash",
+          "BI",
+          "Staff",
+          "Compare"
+        ],
+        "links": [
+          "gold-metric",
+          "metric-wh",
+          "gold-wh",
+          "wh-dash",
+          "wh-bi",
+          "metric-bi",
+          "dash-staff",
+          "bi-staff",
+          "compare-metric",
+          "compare-bi"
+        ],
+        "caption": "The definition is asked directly or published as a copy, and the comparison reads both.",
+        "highlight": [
+          "Metric",
+          "Compare"
+        ]
+      },
+      "probeLinks": [
+        "dbx-metric-query",
+        "dbx-metric-powerbi"
+      ]
+    },
+    {
+      "id": "access",
+      "title": "6. Close the Routes Around the Catalog",
+      "description": [
+        "The masks on the passengers table were correct, and a handout with twenty names and passport numbers was real. A notebook from 2022 had read the files directly with the storage account's key. Unity Catalog was never asked.",
+        "So a list of permissions needs a list of routes beside it. Give rights to groups on whole catalogs and schemas, then find every program that reaches storage by key or address, move it to the table's name, and switch shared keys off.",
+        "Masks follow tags, and tags do not follow copies. A nightly job with an exemption wrote a list of special meals and carried the free-text note along. A buyer read about a passenger's insulin. The repair was no new rule: the job now writes only a kind of meal and a number.",
+        "Deletion has the same shape. Delete by customer number in every table that lineage finds, purge the files, and wait out the retention. Since raw copies, mails and partners hold the person too, each way of working needs a sentence on how a deletion reaches its output."
+      ],
+      "view": {
+        "nodes": [
+          "UC",
+          "Bronze",
+          "Silver",
+          "Gold",
+          "WH",
+          "DelReq",
+          "Watch"
+        ],
+        "links": [
+          "silver-gold",
+          "uc-silver",
+          "uc-gold",
+          "uc-bronze",
+          "uc-wh",
+          "delreq-bronze",
+          "delreq-silver",
+          "uc-watch",
+          {
+            "from": "Gold",
+            "to": "WH",
+            "label": "only through UC"
+          }
+        ],
+        "caption": "Every reader passes the catalog by name, and deletion requests are applied table by table.",
+        "highlight": [
+          "UC",
+          "DelReq"
+        ]
+      },
+      "decisionPrompt": "Permissions and masks are right, and the data leaked. Which question did the permission review not ask?",
+      "whyNow": [
+        "Many more people now read these tables, in more tools than one team can oversee."
+      ],
+      "concepts": [
+        {
+          "term": "Path around the catalog",
+          "definition": "Any read that uses a key or a storage address instead of a table name.",
+          "whyItMatters": "Catalog rules cannot apply to a request they never see.",
+          "example": "Shared keys, old mounts, clusters without isolation."
+        },
+        {
+          "term": "Attribute-based policy",
+          "definition": "A mask or filter that applies wherever a tag is set.",
+          "whyItMatters": "One rule covers every tagged column, and none that lacks the tag.",
+          "example": "The tag 'personal' on names, passport numbers and notes."
+        },
+        {
+          "term": "Physical deletion",
+          "definition": "Removing the row, rewriting its files and then vacuuming the old ones.",
+          "whyItMatters": "A deleted row stays readable in older files until the last step.",
+          "example": "With weekly cleaning and seven days of retention, plan for up to three weeks."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Exemption vs. minimal output",
+          "description": "An exempt job can do its work and can also copy what it should not.",
+          "chosen": "Allow the exemption and reduce what the job writes. What it does not write, nobody has to hide."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Watching storage logs for a week before closing the door.",
+          "why": "The program that breaks is the quiet one that comes once a month.",
+          "instead": "Look back a full quarter and sort by fewest requests."
+        },
+        {
+          "trap": "Masking a column that programs search or join on.",
+          "why": "The mask is applied before the search, so a search finds nothing and a join matches everything with everything.",
+          "instead": "Give programs a meaningless key to join on, and make them fail on an impossible zero."
+        },
+        {
+          "trap": "Mixing tonight's rows and a deletion in one transaction.",
+          "why": "A stream that skips changed commits also skips the new rows in that commit.",
+          "instead": "Give the deletion a commit of its own."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Shared keys are switched off and a monthly report fails",
+          "expectedBehavior": "The report stops with error 403 and its owner calls.",
+          "mitigation": "Keep the switch reversible for a day, move the report to the table, and then renew both keys."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "The statistics office asks for a new breakdown that needs age and nationality for each crossing",
+          "detection": "A formal request with a yearly deadline",
+          "attractor": "Personal data gains a lawful new reader who needs less than a table and more than nothing.",
+          "business": "Deliver on time without opening the passengers table.",
+          "residue": "Already survived. The job writes only year of birth and counts under a tag, the file is deleted after 90 days, and the copy has its line in the register.",
+          "components": [
+            "UC",
+            "Gold",
+            "Silver",
+            "Watch"
+          ],
+          "group": "Regulation",
+          "survived": true
+        },
+        {
+          "stressor": "Passengers begin to demand deletion through consumer apps, in hundreds",
+          "detection": "Requests a week, and replies that turn out to be wrong",
+          "attractor": "'All deleted' becomes a statement that strangers test. One forgotten copy turns into a public letter.",
+          "business": "Answer truthfully within the deadline.",
+          "residue": "One table of requests by customer number, a deletion sentence for every way of working, and an invented passenger who is booked, deleted and searched for.",
+          "components": [
+            "DelReq",
+            "Bronze",
+            "Silver",
+            "UC"
+          ],
+          "group": "Society"
+        }
+      ],
+      "recap": {
+        "before": "Rules that held for one way in.",
+        "after": "Every reader comes by name, and every copy has a line.",
+        "newRisk": "The data is guarded. The code that writes it can still be changed by hand."
+      },
+      "probeLinks": [
+        "dbx-permissions",
+        "dbx-filters-masks",
+        "azure-shared-key"
+      ]
+    },
+    {
+      "id": "release",
+      "title": "7. One Path to Production, Under a Name Nobody Can Leave With",
+      "description": [
+        "On a Friday afternoon an engineer carried a tested change into daily use by hand. The code still named a practice table that held every fifth booking. On Saturday the list said 6 cold trailers, 31 came, and the ship left 40 minutes late.",
+        "All work, whatever its tool, now takes one path: a pull request approved by somebody else, tests on invented data, and a bundle deployed by a release service. Jobs run as a service principal that belongs to a team.",
+        "Take table names out of the code. Each target in the bundle names its own table, and the variable has no default, so a forgotten value stops the release instead of reading practice data.",
+        "Order the steps by readiness. Only the first has a clock. The pipeline starts when the copy is done, and reports start when the cleaned table has been updated. Each step also checks the date of what it reads, since a punctual start on old data is the quiet failure."
+      ],
+      "options": [
+        {
+          "name": "Bundle, release service and table triggers (default)",
+          "description": "One reviewed path for SQL, Python and job settings.",
+          "pros": [
+            "Production can be rebuilt from the repository.",
+            "A change has an author, a reviewer and a commit."
+          ],
+          "cons": [
+            "Setting it up comes before any benefit.",
+            "Emergencies need a written exception for two administrators."
+          ],
+          "view": {
+            "nodes": [
+              "Repo",
+              "Release",
+              "Jobs",
+              "Pipe",
+              "Copy",
+              "BookingDB",
+              "Bronze",
+              "Silver",
+              "Watch"
+            ],
+            "links": [
+              "db-copy",
+              "copy-bronze",
+              "bronze-pipe",
+              "pipe-silver",
+              "repo-release",
+              "release-jobs",
+              "release-pipe",
+              "jobs-copy",
+              "jobs-pipe",
+              "pipe-watch",
+              "jobs-watch"
+            ],
+            "caption": "The release service deploys what was reviewed; jobs start by clock once and by readiness afterwards.",
+            "highlight": [
+              "Repo",
+              "Release",
+              "Jobs"
+            ]
+          }
+        },
+        {
+          "name": "Releases from a laptop",
+          "description": "The same bundle, deployed by whoever wrote it.",
+          "pros": [
+            "Quick for a small team."
+          ],
+          "cons": [
+            "The deployer is part of a bundle's identity, so two people can create two jobs with one name.",
+            "Nobody can say which commit runs."
+          ],
+          "view": {
+            "nodes": [
+              "Repo",
+              "Engineer",
+              "Jobs",
+              "Pipe",
+              "Copy",
+              "Bronze",
+              "Silver"
+            ],
+            "links": [
+              "copy-bronze",
+              "bronze-pipe",
+              "pipe-silver",
+              "jobs-copy",
+              "jobs-pipe",
+              "repo-eng",
+              "eng-jobs"
+            ],
+            "caption": "Each engineer deploys from their own folder.",
+            "highlight": [
+              "Engineer"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "The repository is right and production is wrong. How do you find out in five minutes and not in three hours?",
+      "whyNow": [
+        "The design has five moving parts, and any of them can be changed by a person in a hurry."
+      ],
+      "concepts": [
+        {
+          "term": "Service principal",
+          "definition": "An account for programs, owned by a team.",
+          "whyItMatters": "Nobody's departure removes it, and its rights can be limited to one job.",
+          "example": "The release signs in with a short-lived token from its build system and no stored password."
+        },
+        {
+          "term": "Declarative Automation Bundle",
+          "definition": "Jobs, pipelines and settings as files with one target per environment.",
+          "whyItMatters": "The plan shows what somebody changed by hand in the job's settings.",
+          "example": "The plan compares settings. Nothing found says it compares file contents, so make the files read-only."
+        },
+        {
+          "term": "Table-update trigger",
+          "definition": "A job that starts when a table has changed and been quiet for a while.",
+          "whyItMatters": "It replaces guessed start times.",
+          "example": "Pass the table version along, and two departments can compare 418 with 419."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Control vs. speed in an emergency",
+          "description": "A strict path is slow at three in the morning.",
+          "chosen": "Two administrators may change a job by hand, and the change is in the repository the next working day."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Giving the table variable a default.",
+          "why": "The third environment then works at once, on practice data.",
+          "instead": "No default, and a check that production names begin with the production catalog."
+        },
+        {
+          "trap": "Scheduling between two and three at night in local time.",
+          "why": "That hour does not exist on one night in March and comes twice in October.",
+          "instead": "Start at 01:30 or earlier, or let readiness start the job."
+        },
+        {
+          "trap": "Tidying a resource out of the bundle file.",
+          "why": "What an earlier release set up and the file no longer names is deleted.",
+          "instead": "Read the plan for the word 'delete', and unbind a pipeline before you move it."
+        }
+      ],
+      "flows": [
+        {
+          "name": "One change, one night",
+          "note": "The commit that was reviewed is the commit that runs.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Repo",
+                "label": "Git Repository + Bundles"
+              },
+              {
+                "id": "Release",
+                "label": "Release Service"
+              },
+              {
+                "id": "Jobs",
+                "label": "Lakeflow Jobs"
+              },
+              {
+                "id": "Copy",
+                "label": "Bookings Copy Job"
+              },
+              {
+                "id": "Pipe",
+                "label": "Lakeflow Pipeline (SQL)"
+              },
+              {
+                "id": "Silver",
+                "label": "Cleaned Bookings (silver)"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Repo",
+                "to": "Release",
+                "arrow": "->>",
+                "label": "approved commit, tests passed"
+              },
+              {
+                "from": "Release",
+                "to": "Release",
+                "arrow": "->>",
+                "label": "validate, production tables named?"
+              },
+              {
+                "from": "Release",
+                "to": "Jobs",
+                "arrow": "->>",
+                "label": "deploy bundle as service principal"
+              },
+              {
+                "from": "Release",
+                "to": "Pipe",
+                "arrow": "->>",
+                "label": "deploy bundle as service principal"
+              },
+              {
+                "from": "Jobs",
+                "to": "Copy",
+                "arrow": "->>",
+                "label": "00:10 by the clock"
+              },
+              {
+                "type": "alt",
+                "label": "copy complete for this night",
+                "messages": [
+                  {
+                    "from": "Copy",
+                    "to": "Jobs",
+                    "arrow": "-->>",
+                    "label": "done"
+                  },
+                  {
+                    "from": "Jobs",
+                    "to": "Pipe",
+                    "arrow": "->>",
+                    "label": "start"
+                  },
+                  {
+                    "from": "Pipe",
+                    "to": "Silver",
+                    "arrow": "->>",
+                    "label": "cleaned bookings by 01:30"
+                  }
+                ],
+                "else": {
+                  "label": "copy missing or old",
+                  "messages": [
+                    {
+                      "from": "Jobs",
+                      "to": "Jobs",
+                      "arrow": "->>",
+                      "label": "do not start, send message"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Release",
+            "Jobs"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Runtime support ends and a job is moved to the new version",
+          "expectedBehavior": "The old job keeps running after the end of support. The upgrade is what breaks it.",
+          "mitigation": "Declare every package, and run old and new side by side for a week. An undeclared database driver stopped the kitchens' dinner list."
+        }
+      ],
+      "recap": {
+        "before": "Work tied to people and start times.",
+        "after": "One path, one identity per team, and steps that wait for data.",
+        "newRisk": "It will still fail one night, and the author will be asleep."
+      },
+      "view": {
+        "nodes": [
+          "Repo",
+          "Release",
+          "Jobs",
+          "Pipe",
+          "Copy",
+          "BookingDB",
+          "Bronze",
+          "Silver",
+          "Watch"
+        ],
+        "links": [
+          "db-copy",
+          "copy-bronze",
+          "bronze-pipe",
+          "pipe-silver",
+          "repo-release",
+          "release-jobs",
+          "release-pipe",
+          "jobs-copy",
+          "jobs-pipe",
+          "pipe-watch",
+          "jobs-watch"
+        ],
+        "caption": "The release service deploys what was reviewed; jobs start by clock once and by readiness afterwards.",
+        "highlight": [
+          "Repo",
+          "Release",
+          "Jobs"
+        ]
+      },
+      "probeLinks": [
+        "dbx-bundle-direct",
+        "dbx-table-trigger"
+      ]
+    },
+    {
+      "id": "repair",
+      "title": "8. Let a Stranger Repair It at Four in the Morning",
+      "description": [
+        "A storm cancels two crossings. The refund job stops with 97 of 214 lines written and the bank's deadline is at six. The engineer on duty sees the error and the repair button, and does not know whether pressing it pays 97 people twice.",
+        "Two things would have answered. The step itself can be made safe to repeat, by writing once or by merging on a key that says what counts as the same payment. And a card beside each job names its owner, the result that should be there, the deadline, and whether each step may run again.",
+        "Pass the run's date as a parameter. A step that looks for 'yesterday' finds a different day when it is repaired on Wednesday.",
+        "Then look at the whole. Count the ways of working, give each a second person who has repaired it in daylight, and ask of every scheduled job who reads it. Of 80 pieces that were retired, 34 had no reader at all."
+      ],
+      "view": {
+        "nodes": [
+          "Jobs",
+          "Pipe",
+          "Copy",
+          "Bronze",
+          "Silver",
+          "Watch",
+          "Engineer",
+          "Repo"
+        ],
+        "links": [
+          "copy-bronze",
+          "bronze-pipe",
+          "pipe-silver",
+          "jobs-copy",
+          "jobs-pipe",
+          "pipe-watch",
+          "jobs-watch",
+          "watch-eng",
+          "repo-eng",
+          "eng-jobs"
+        ],
+        "caption": "The message reaches whoever is on duty, the card says what may be repeated, and the system tables keep the record.",
+        "highlight": [
+          "Engineer",
+          "Repo",
+          "Watch"
+        ]
+      },
+      "decisionPrompt": "97 of 214 lines are written and the deadline is in two hours. What must be written down before anyone presses Repair?",
+      "whyNow": [
+        "A design is supported only when somebody who did not build it can repair it."
+      ],
+      "concepts": [
+        {
+          "term": "Idempotent step",
+          "definition": "Running it twice leaves the same result as running it once.",
+          "whyItMatters": "Repair Run repeats failed tasks without knowing whether they already wrote.",
+          "example": "MERGE on booking and cancellation date wrote 117 missing lines, then none."
+        },
+        {
+          "term": "Repair card",
+          "definition": "Owner, expected result, deadline, and 'may this step run again?' per step.",
+          "whyItMatters": "The logs say what happened. Only the card says whether to press.",
+          "example": "Keep CARD.md in the repository and its link in the job's description."
+        },
+        {
+          "term": "Supported way",
+          "definition": "A way with an owner, template, access rules, cost limit, path to production and review date.",
+          "whyItMatters": "It counts only if a stranger can repair the work with what has been prepared.",
+          "example": "A June drill failed by evening: no right to read logs, and only one person could approve."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Few ways vs. the way that fits",
+          "description": "Fewer ways are easier to staff. Refusing a way that fits makes teams work around the rule.",
+          "chosen": "Support a short list, answer requests within days, and give every exception an owner, a payer and an end date."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Sending the alarm to the author.",
+          "why": "The author is on leave and the message wakes nobody.",
+          "instead": "Alert the person on duty first and the owner second."
+        },
+        {
+          "trap": "MERGE without cleaning the list first.",
+          "why": "Duplicates in the source list are both inserted, and a row with an empty key is inserted on every run.",
+          "instead": "Remove doubles, and refuse lines without a key, before the merge."
+        }
+      ],
+      "flows": [
+        {
+          "name": "Repair from a card",
+          "note": "The count comes before the button.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Jobs",
+                "label": "Lakeflow Jobs"
+              },
+              {
+                "id": "Engineer",
+                "label": "Engineer on Duty"
+              },
+              {
+                "id": "Repo",
+                "label": "Git Repository + Bundles"
+              },
+              {
+                "id": "Silver",
+                "label": "Cleaned Bookings (silver)"
+              },
+              {
+                "id": "Watch",
+                "label": "Event Logs & System Tables"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Jobs",
+                "to": "Engineer",
+                "arrow": "->>",
+                "label": "refund step failed at 04:10"
+              },
+              {
+                "from": "Engineer",
+                "to": "Repo",
+                "arrow": "->>",
+                "label": "open the card of this job"
+              },
+              {
+                "from": "Engineer",
+                "to": "Silver",
+                "arrow": "->>",
+                "label": "lines expected and written"
+              },
+              {
+                "from": "Silver",
+                "to": "Engineer",
+                "arrow": "-->>",
+                "label": "214 expected, 97 written"
+              },
+              {
+                "type": "alt",
+                "label": "card says the step may run again",
+                "messages": [
+                  {
+                    "from": "Engineer",
+                    "to": "Jobs",
+                    "arrow": "->>",
+                    "label": "repair run with the same date"
+                  },
+                  {
+                    "from": "Jobs",
+                    "to": "Silver",
+                    "arrow": "->>",
+                    "label": "merge writes the missing 117"
+                  },
+                  {
+                    "from": "Jobs",
+                    "to": "Watch",
+                    "arrow": "-->>",
+                    "label": "second attempt succeeded"
+                  }
+                ],
+                "else": {
+                  "label": "card forbids it or is missing",
+                  "messages": [
+                    {
+                      "from": "Engineer",
+                      "to": "Engineer",
+                      "arrow": "->>",
+                      "label": "call the owner, do not press"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Engineer"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "The storage region has a fault overnight",
+          "expectedBehavior": "No new tables. Readers use the last export, which carries its date and time.",
+          "mitigation": "Export the four results people need every day at noon, and restart jobs that have a card first."
+        },
+        {
+          "scenario": "The workspace is lost",
+          "expectedBehavior": "Jobs and pipelines are deployed again from the repository, and tables come back from copies.",
+          "mitigation": "In a trial this took 3 h 50 min, almost two hours of it for one password that lived only in the old workspace. Keep secrets in a vault outside."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A large customer insists on a contract with a punctuality penalty from next quarter",
+          "detection": "Draft contracts that quote the company's own numbers",
+          "attractor": "'On time' turns from a talking point into money. The number must be the same in the contract, the report and the invoice, and provable for a past month.",
+          "business": "Sign the contract without creating a fifth definition.",
+          "residue": "Already survived. The definition lives in one metric view, its copies are compared, and the text in force each month is stored beside the results.",
+          "components": [
+            "Metric",
+            "Compare",
+            "BI",
+            "Gold"
+          ],
+          "group": "Customers",
+          "survived": true
+        },
+        {
+          "stressor": "Two of six data teams move to another company after a reorganization",
+          "detection": "Resignations, and jobs whose second person is missing",
+          "attractor": "Knowledge leaves faster than it can be written down, and the remaining teams inherit work they never saw.",
+          "business": "Keep the night running with fewer people.",
+          "residue": "Work is counted by way, each way has two people who have repaired it, cards live with the code, and unused work is switched off first.",
+          "components": [
+            "Engineer",
+            "Repo",
+            "Jobs",
+            "Watch"
+          ],
+          "group": "Organization"
+        }
+      ],
+      "recap": {
+        "before": "Only the author could repair it.",
+        "after": "Any engineer on duty can, from a card.",
+        "newRisk": "The remaining risk is growth: new ways that nobody signed for."
+      },
+      "probeLinks": [
+        "dbx-repair",
+        "dbx-merge",
+        "dbx-jobs-tables"
+      ]
+    }
+  ],
+  "finalDesign": {
+    "title": "Final Design",
+    "description": "A braked copy job and managed connectors fill raw tables. A SQL pipeline separates good rows from bad and keeps written promises in Unity Catalog. Shared numbers are metric views whose copies are compared. Everything is released as a bundle by a service principal, started by readiness, and repairable from a card.",
+    "view": {
+      "nodes": [
+        "BookingDB",
+        "Apps",
+        "Files",
+        "Copy",
+        "Connect",
+        "Bronze",
+        "Pipe",
+        "Silver",
+        "Quar",
+        "BookOffice",
+        "Gold",
+        "UC",
+        "Metric",
+        "WH",
+        "BI",
+        "Dash",
+        "Staff",
+        "Compare",
+        "DelReq",
+        "Repo",
+        "Release",
+        "Jobs",
+        "Watch",
+        "Engineer"
+      ],
+      "links": [
+        "db-copy",
+        "apps-connect",
+        "files-connect",
+        "copy-bronze",
+        "connect-bronze",
+        "bronze-pipe",
+        "pipe-silver",
+        "pipe-quar",
+        "quar-office",
+        "office-db",
+        "silver-gold",
+        "gold-metric",
+        "metric-wh",
+        "wh-dash",
+        "wh-bi",
+        "metric-bi",
+        "dash-staff",
+        "bi-staff",
+        "compare-metric",
+        "uc-gold",
+        "uc-wh",
+        "delreq-bronze",
+        "repo-release",
+        "release-jobs",
+        "jobs-copy",
+        "jobs-pipe",
+        "pipe-watch",
+        "jobs-watch",
+        "watch-eng",
+        "eng-jobs"
+      ],
+      "caption": "Bookings become cleaned, promised and defined numbers, while catalog, release path and repair cards hold for every table on the way."
+    }
+  },
+  "satisfies": {
+    "functional": [
+      {
+        "requirement": "Complete nightly copy",
+        "how": "Changed rows, then a key comparison with a brake; managed connectors for the rest.",
+        "steps": [
+          "ingest"
+        ]
+      },
+      {
+        "requirement": "Tables others can read",
+        "how": "Declarative pipeline, and a four-line promise per table.",
+        "steps": [
+          "transform",
+          "promise"
+        ]
+      },
+      {
+        "requirement": "Repairable bad rows",
+        "how": "Quarantine with a named reader, and a constraint on the table.",
+        "steps": [
+          "quality"
+        ]
+      },
+      {
+        "requirement": "One definition per number",
+        "how": "Metric view, a list of copies, and a comparison by route.",
+        "steps": [
+          "define"
+        ]
+      },
+      {
+        "requirement": "Personal data protected and deletable",
+        "how": "Access by name only, tagged masks, deletion by number.",
+        "steps": [
+          "access"
+        ]
+      },
+      {
+        "requirement": "Reviewed release and repair",
+        "how": "Bundles deployed by a service, cards and idempotent steps.",
+        "steps": [
+          "release",
+          "repair"
+        ]
+      }
+    ],
+    "nonFunctional": [
+      {
+        "requirement": "Ready by 01:30",
+        "how": "One clock at the start and readiness triggers afterwards.",
+        "steps": [
+          "release"
+        ]
+      },
+      {
+        "requirement": "No silent loss",
+        "how": "Counts before marking, quarantine, plan alarms and dates on lists.",
+        "steps": [
+          "ingest",
+          "transform",
+          "quality"
+        ]
+      },
+      {
+        "requirement": "No job in a person's name",
+        "how": "Service principals owned by teams.",
+        "steps": [
+          "release"
+        ]
+      },
+      {
+        "requirement": "Definitions stay aligned",
+        "how": "Nightly comparison of every copy.",
+        "steps": [
+          "define"
+        ]
+      },
+      {
+        "requirement": "Any engineer can repair",
+        "how": "Cards, daylight drills and a second person per way.",
+        "steps": [
+          "repair"
+        ]
+      },
+      {
+        "requirement": "Explained cost",
+        "how": "Few supported ways, planner alarms and retirement of unread work.",
+        "steps": [
+          "transform",
+          "repair"
+        ]
+      }
+    ]
+  },
+  "technologyChoices": [
+    {
+      "concern": "Ingestion and change capture (this design: own copy job + Lakeflow Connect)",
+      "steps": [
+        "ingest"
+      ],
+      "selfHosted": [
+        {
+          "name": "Debezium",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Airbyte",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Kafka Connect",
+          "icon": "assets/tech-icons/kafka.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "AWS DMS",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Amazon AppFlow",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Datastream",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          },
+          {
+            "name": "BigQuery Data Transfer Service",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Data Factory",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Lakeflow Connect",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ]
+      },
+      "tradeoff": [
+        "A managed connector leaves no loading code, but check its release stage and how it notices deletions.",
+        "Log-based capture shifts work to the owner of the source database."
+      ],
+      "makesIrrelevant": "A generally available log connector would retire the copy job and its key comparison."
+    },
+    {
+      "concern": "Transformation (this design: Lakeflow declarative pipelines)",
+      "steps": [
+        "transform",
+        "quality"
+      ],
+      "selfHosted": [
+        {
+          "name": "Apache Spark",
+          "icon": "assets/tech-icons/spark.png"
+        },
+        {
+          "name": "dbt Core",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Apache Airflow",
+          "icon": "assets/tech-icons/airflow.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "AWS Glue",
+            "icon": "assets/tech-icons/Arch_AWS-Glue_64.png"
+          },
+          {
+            "name": "EMR",
+            "icon": "assets/tech-icons/Arch_Amazon-EMR_64.png"
+          },
+          {
+            "name": "Redshift",
+            "icon": "assets/tech-icons/Arch_Amazon-Redshift_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Dataflow",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          },
+          {
+            "name": "Dataform",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "BigQuery",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Databricks",
+            "icon": "assets/tech-icons/10787-icon-service-Azure-Databricks.svg"
+          },
+          {
+            "name": "Microsoft Fabric",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Declarative tools remove ordering and incremental logic and hide the choice between partial and full calculation.",
+        "For a few million rows a single PostgreSQL server would do. Shared tables and several teams justify the platform, not volume."
+      ],
+      "makesIrrelevant": "Incremental materialized views make most hand-written watermark logic unnecessary."
+    },
+    {
+      "concern": "Catalog, access and lineage (this design: Unity Catalog)",
+      "steps": [
+        "promise",
+        "access"
+      ],
+      "selfHosted": [
+        {
+          "name": "Unity Catalog (open source)",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Apache Ranger",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "OpenMetadata",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Lake Formation",
+            "icon": "assets/tech-icons/Arch_AWS-Lake-Formation_64.png"
+          },
+          {
+            "name": "AWS Glue Data Catalog",
+            "icon": "assets/tech-icons/Arch_AWS-Glue_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Dataplex Universal Catalog",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          },
+          {
+            "name": "BigQuery",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Microsoft Purview",
+            "icon": "assets/tech-icons/00011-icon-service-Compliance.svg"
+          },
+          {
+            "name": "Unity Catalog",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ]
+      },
+      "tradeoff": [
+        "A catalog protects what is asked by name. Keys and copies need closing by hand.",
+        "Open table formats keep the data portable. Policies and definitions have to be exported separately."
+      ],
+      "makesIrrelevant": "Tag-based policies replace per-table masks, provided that copies are tagged."
+    },
+    {
+      "concern": "Definitions and reports (this design: metric views + Power BI)",
+      "steps": [
+        "define"
+      ],
+      "selfHosted": [
+        {
+          "name": "Cube",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "dbt Semantic Layer",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Apache Superset",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "QuickSight",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Redshift",
+            "icon": "assets/tech-icons/Arch_Amazon-Redshift_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Looker",
+            "icon": "assets/tech-icons/BusinessIntelligence-512-color.png"
+          },
+          {
+            "name": "BigQuery",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Power BI",
+            "icon": "assets/tech-icons/03332-icon-service-Power-BI-Embedded.svg"
+          },
+          {
+            "name": "Azure Databricks",
+            "icon": "assets/tech-icons/10787-icon-service-Azure-Databricks.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "A semantic layer inside the report tool serves that tool only.",
+        "Keep the report tool people already use and move the definition below it."
+      ],
+      "makesIrrelevant": "Direct support for metric views in every tool would remove the comparison job."
+    },
+    {
+      "concern": "Release, orchestration and operations",
+      "steps": [
+        "release",
+        "repair"
+      ],
+      "selfHosted": [
+        {
+          "name": "GitHub Actions",
+          "icon": "assets/tech-icons/github-actions.png"
+        },
+        {
+          "name": "Apache Airflow",
+          "icon": "assets/tech-icons/airflow.png"
+        },
+        {
+          "name": "Terraform",
+          "icon": "assets/tech-icons/terraform.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Step Functions",
+            "icon": "assets/tech-icons/Arch_AWS-Step-Functions_64.png"
+          },
+          {
+            "name": "CloudWatch",
+            "icon": "assets/tech-icons/Arch_Amazon-CloudWatch_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Cloud Composer",
+            "icon": "assets/tech-icons/DataAnalytics-512-color.png"
+          },
+          {
+            "name": "Cloud Monitoring",
+            "icon": "assets/tech-icons/Operations-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure DevOps",
+            "icon": "assets/tech-icons/03393-icon-service-Managed-DevOps-Pools.svg"
+          },
+          {
+            "name": "Azure Monitor",
+            "icon": "assets/tech-icons/00001-icon-service-Monitor.svg"
+          },
+          {
+            "name": "Key Vault",
+            "icon": "assets/tech-icons/10245-icon-service-Key-Vaults.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "An outside scheduler may start a job, but the job should be defined in one place.",
+        "Bundles cover Databricks objects. Networks and storage still need infrastructure code."
+      ],
+      "makesIrrelevant": "Table-update triggers remove guessed start times."
+    }
+  ],
+  "interviewScript": [
+    {
+      "phase": "Scope",
+      "time": "0-5 min",
+      "say": [
+        "Ask who acts on the result, at what hour, and what they do when it is missing.",
+        "Say out loud that the data is small and that volume will not decide the design."
+      ]
+    },
+    {
+      "phase": "Baseline",
+      "time": "5-10 min",
+      "say": [
+        "Draw three notebooks on a clock and remove one person's account."
+      ]
+    },
+    {
+      "phase": "Copy and prepare",
+      "time": "10-22 min",
+      "say": [
+        "Delete a booking and ask where the deletion is visible.",
+        "Choose the most managed transformation and name its blind spot.",
+        "Follow one bad row through four kinds of check."
+      ]
+    },
+    {
+      "phase": "Meaning and access",
+      "time": "22-33 min",
+      "say": [
+        "Show two correct reports that disagree, and move the definition.",
+        "Ask for the list of routes, not only the list of permissions."
+      ]
+    },
+    {
+      "phase": "Release and repair",
+      "time": "33-45 min",
+      "say": [
+        "Walk a change from commit to night run.",
+        "Repair 97 of 214 lines from a card, and finish with who owns each way."
+      ]
+    }
+  ],
+  "levelVariants": [
+    {
+      "level": "Mid-level",
+      "expectations": [
+        "Separates raw, cleaned and ready tables and explains why.",
+        "Notices that a query cannot see deleted rows.",
+        "Runs jobs under a service account and from a repository."
+      ]
+    },
+    {
+      "level": "Senior",
+      "expectations": [
+        "Designs quarantine, constraints and idempotent writes, including empty values.",
+        "Keeps one definition and checks its copies.",
+        "Orders steps by readiness and handles reruns with fixed dates."
+      ]
+    },
+    {
+      "level": "Staff / Architect",
+      "expectations": [
+        "Limits the number of supported ways and defines how a team may leave them.",
+        "Finds routes around the catalog and designs deletion across copies.",
+        "Argues when this platform is too much, and what leaving it would cost."
+      ]
+    }
+  ],
+  "followUps": [
+    "The quay wants bookings within five minutes instead of by 01:30. What changes, and who is on call for it?",
+    "How would you move from the copy job to the log connector without losing or doubling a night?",
+    "A second platform needs to read three of these tables. What do you share, and who answers for access there?",
+    "How would you prove to an auditor what 'on time' meant last November?",
+    "When would one PostgreSQL server and a cron job be the better answer?"
+  ],
+  "toProbeFurther": {
+    "links": [
+      {
+        "id": "dbx-query-connector",
+        "group": "Bringing data in",
+        "groupDescription": "How changes, deletions and files arrive.",
+        "title": "Query-based connectors",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ingestion/lakeflow-connect/query-based-overview",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "What a cursor column sees, and what it cannot."
+      },
+      {
+        "id": "dbx-pg-limits",
+        "group": "Bringing data in",
+        "groupDescription": "How changes, deletions and files arrive.",
+        "title": "PostgreSQL connector limitations",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ingestion/lakeflow-connect/postgresql-limits",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Replica identity, slots and other duties at the source."
+      },
+      {
+        "id": "dbx-pg-maintenance",
+        "group": "Bringing data in",
+        "groupDescription": "How changes, deletions and files arrive.",
+        "title": "Maintain PostgreSQL ingestion pipelines",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ingestion/lakeflow-connect/postgresql-maintenance",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Finding unused slots before they fill a disk."
+      },
+      {
+        "id": "pg-logical-decoding",
+        "group": "Bringing data in",
+        "groupDescription": "How changes, deletions and files arrive.",
+        "title": "Logical decoding concepts",
+        "url": "https://www.postgresql.org/docs/current/logicaldecoding-explanation.html",
+        "source": "PostgreSQL",
+        "type": "Docs",
+        "why": "Why a slot knows nothing about its reader."
+      },
+      {
+        "id": "dbx-autoloader-faq",
+        "group": "Bringing data in",
+        "groupDescription": "How changes, deletions and files arrive.",
+        "title": "Auto Loader FAQ",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ingestion/cloud-object-storage/auto-loader/faq",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Files are recognized by path."
+      },
+      {
+        "id": "dbx-incremental",
+        "group": "Pipelines and quality",
+        "groupDescription": "Declared tables, partial updates and rules.",
+        "title": "Incremental refresh for materialized views",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ldp/incremental-refresh",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "When a view is calculated in part, and when in full."
+      },
+      {
+        "id": "dbx-auto-cdc",
+        "group": "Pipelines and quality",
+        "groupDescription": "Declared tables, partial updates and rules.",
+        "title": "The AUTO CDC APIs",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ldp/cdc",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Applying changes in the right order."
+      },
+      {
+        "id": "dbx-expectations",
+        "group": "Pipelines and quality",
+        "groupDescription": "Declared tables, partial updates and rules.",
+        "title": "Pipeline expectations",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ldp/expectations",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Warn, drop or fail."
+      },
+      {
+        "id": "dbx-expectation-patterns",
+        "group": "Pipelines and quality",
+        "groupDescription": "Declared tables, partial updates and rules.",
+        "title": "Expectation patterns",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/ldp/expectation-patterns",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "The quarantine pattern."
+      },
+      {
+        "id": "dbx-constraints",
+        "group": "Pipelines and quality",
+        "groupDescription": "Declared tables, partial updates and rules.",
+        "title": "Constraints on tables",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/tables/constraints",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Rules that stay when the tool changes."
+      },
+      {
+        "id": "dbx-metric-query",
+        "group": "Meaning and access",
+        "groupDescription": "One definition, one door.",
+        "title": "Query metric views",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/uc-semantics/metric-views/query",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Asking for a measure instead of a formula."
+      },
+      {
+        "id": "dbx-metric-powerbi",
+        "group": "Meaning and access",
+        "groupDescription": "One definition, one door.",
+        "title": "Connect metric views to Power BI",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/partners/bi/power-bi/publish-metric-views",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "What is translated and what is dropped."
+      },
+      {
+        "id": "dbx-permissions",
+        "group": "Meaning and access",
+        "groupDescription": "One definition, one door.",
+        "title": "Unity Catalog permissions concepts",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/data-governance/unity-catalog/access-control/permissions-concepts",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Three questions before a read."
+      },
+      {
+        "id": "dbx-filters-masks",
+        "group": "Meaning and access",
+        "groupDescription": "One definition, one door.",
+        "title": "Row filters and column masks",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/data-governance/unity-catalog/filters-and-masks/",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Rules by reader, and their traps."
+      },
+      {
+        "id": "azure-shared-key",
+        "group": "Meaning and access",
+        "groupDescription": "One definition, one door.",
+        "title": "Prevent Shared Key authorization",
+        "url": "https://learn.microsoft.com/en-us/azure/storage/common/shared-key-authorization-prevent",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Closing the door beside the catalog."
+      },
+      {
+        "id": "dbx-bundle-direct",
+        "group": "Release and repair",
+        "groupDescription": "From commit to a repaired night.",
+        "title": "The direct deployment engine",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/dev-tools/bundles/direct",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "How a plan compares file, last release and reality."
+      },
+      {
+        "id": "dbx-table-trigger",
+        "group": "Release and repair",
+        "groupDescription": "From commit to a repaired night.",
+        "title": "Trigger jobs when tables are updated",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/jobs/trigger-table-update",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Starting by readiness."
+      },
+      {
+        "id": "dbx-repair",
+        "group": "Release and repair",
+        "groupDescription": "From commit to a repaired night.",
+        "title": "Troubleshoot and repair job failures",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/jobs/repair-job-failures",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "What the repair button repeats."
+      },
+      {
+        "id": "dbx-merge",
+        "group": "Release and repair",
+        "groupDescription": "From commit to a repaired night.",
+        "title": "MERGE INTO",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/sql/language-manual/delta-merge-into",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Writes that are safe to repeat."
+      },
+      {
+        "id": "dbx-jobs-tables",
+        "group": "Release and repair",
+        "groupDescription": "From commit to a repaired night.",
+        "title": "Jobs system tables",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/admin/system-tables/jobs",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Runs, owners and repairs as rows."
+      }
+    ]
+  },
+  "highLevelArchitecture": {
+    "nodes": [
+      {
+        "id": "BookingDB",
+        "label": "Booking Database (PostgreSQL)",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Owns every booking. Cancelled bookings are deleted from it, not marked."
+      },
+      {
+        "id": "Apps",
+        "label": "Salesforce + SAP",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Freight customers, and finance data offered as a share."
+      },
+      {
+        "id": "Files",
+        "label": "Weather & Port Files",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "Suppliers drop new files into cloud storage."
+      },
+      {
+        "id": "Copy",
+        "label": "Bookings Copy Job",
+        "type": "worker",
+        "category": "async",
+        "traits": [
+          "idempotent"
+        ],
+        "description": "Company-written nightly program: fetch changed rows, then compare all keys."
+      },
+      {
+        "id": "CDC",
+        "label": "CDC Gateway (log reader)",
+        "type": "worker",
+        "category": "async",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Managed connector that reads the database log through a replication slot."
+      },
+      {
+        "id": "Connect",
+        "label": "Lakeflow Connect + Auto Loader",
+        "type": "worker",
+        "category": "async",
+        "traits": [],
+        "description": "Managed connectors for applications, and incremental loading of files."
+      },
+      {
+        "id": "Bronze",
+        "label": "Raw Tables (bronze)",
+        "type": "object-storage",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "What arrived, as it arrived, in managed Delta tables."
+      },
+      {
+        "id": "Pipe",
+        "label": "Lakeflow Pipeline (SQL)",
+        "type": "worker",
+        "category": "compute",
+        "traits": [
+          "derived"
+        ],
+        "description": "Declares tables. The platform derives order, retries and partial updates."
+      },
+      {
+        "id": "PyJob",
+        "label": "Python Job",
+        "type": "worker",
+        "category": "compute",
+        "traits": [],
+        "description": "Tested code from a repository, for work that must control its own steps."
+      },
+      {
+        "id": "Dbt",
+        "label": "dbt Project",
+        "type": "worker",
+        "category": "compute",
+        "traits": [],
+        "description": "SQL models with their own toolchain, run as a job task."
+      },
+      {
+        "id": "Silver",
+        "label": "Cleaned Bookings (silver)",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "One row is one lorry on one crossing, with lengths in meters. Ready at 01:30."
+      },
+      {
+        "id": "Quar",
+        "label": "Quarantine Table",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Rows that broke a rule, kept where somebody can repair them."
+      },
+      {
+        "id": "Gold",
+        "label": "Ready Tables (gold)",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "derived"
+        ],
+        "description": "Sums and lists made for a purpose, such as sales by crossing."
+      },
+      {
+        "id": "BookOffice",
+        "label": "Booking Office",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Calls customers about missing lengths from seven in the morning."
+      },
+      {
+        "id": "UC",
+        "label": "Unity Catalog",
+        "type": "service",
+        "category": "control",
+        "traits": [],
+        "description": "Names, permissions, masks, comments and lineage for every table."
+      },
+      {
+        "id": "Metric",
+        "label": "Metric Views",
+        "type": "service",
+        "category": "control",
+        "traits": [],
+        "description": "The one definition of each shared number, kept in the catalog."
+      },
+      {
+        "id": "WH",
+        "label": "SQL Warehouses (serverless)",
+        "type": "service",
+        "category": "compute",
+        "traits": [],
+        "description": "Three shared warehouses: reports, people's own questions, scheduled work."
+      },
+      {
+        "id": "BI",
+        "label": "Power BI Reports",
+        "type": "client",
+        "category": "boundary",
+        "traits": [],
+        "description": "The reporting tool the company already reads. Holds a translated copy of each formula."
+      },
+      {
+        "id": "Dash",
+        "label": "Databricks Dashboard",
+        "type": "client",
+        "category": "boundary",
+        "traits": [],
+        "description": "Asks the metric view directly."
+      },
+      {
+        "id": "Staff",
+        "label": "Freight & Finance Staff",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Plan quays, answer customers and close the week."
+      },
+      {
+        "id": "Compare",
+        "label": "Definition Comparison",
+        "type": "worker",
+        "category": "ops",
+        "traits": [],
+        "description": "Asks each copy of a formula the same question, route by route."
+      },
+      {
+        "id": "DelReq",
+        "label": "Deletion Requests",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Customer numbers to remove everywhere, without names."
+      },
+      {
+        "id": "Repo",
+        "label": "Git Repository + Bundles",
+        "type": "service",
+        "category": "control",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Code, job settings and repair cards, reviewed by a second person."
+      },
+      {
+        "id": "Release",
+        "label": "Release Service",
+        "type": "service",
+        "category": "control",
+        "traits": [],
+        "description": "Deploys bundles to production under a service principal."
+      },
+      {
+        "id": "Jobs",
+        "label": "Lakeflow Jobs",
+        "type": "orchestrator",
+        "category": "control",
+        "traits": [],
+        "description": "Starts the first step by the clock and the rest when their table is ready."
+      },
+      {
+        "id": "Watch",
+        "label": "Event Logs & System Tables",
+        "type": "observability",
+        "category": "ops",
+        "traits": [],
+        "description": "Runs, plans, lineage, quality counts and cost."
+      },
+      {
+        "id": "Engineer",
+        "label": "Engineer on Duty",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Repairs at night what somebody else built."
+      }
+    ],
+    "links": [
+      {
+        "id": "db-copy",
+        "from": "BookingDB",
+        "to": "Copy",
+        "label": "changed rows, then all keys"
+      },
+      {
+        "id": "db-cdc",
+        "from": "BookingDB",
+        "to": "CDC",
+        "label": "log, including deletes"
+      },
+      {
+        "id": "apps-connect",
+        "from": "Apps",
+        "to": "Connect",
+        "label": "records, shares"
+      },
+      {
+        "id": "files-connect",
+        "from": "Files",
+        "to": "Connect",
+        "label": "new files"
+      },
+      {
+        "id": "copy-bronze",
+        "from": "Copy",
+        "to": "Bronze",
+        "label": "merge, mark cancelled"
+      },
+      {
+        "id": "cdc-bronze",
+        "from": "CDC",
+        "to": "Bronze",
+        "label": "apply changes"
+      },
+      {
+        "id": "connect-bronze",
+        "from": "Connect",
+        "to": "Bronze",
+        "label": "append"
+      },
+      {
+        "id": "bronze-pipe",
+        "from": "Bronze",
+        "to": "Pipe",
+        "label": "changes"
+      },
+      {
+        "id": "bronze-py",
+        "from": "Bronze",
+        "to": "PyJob",
+        "label": "rows"
+      },
+      {
+        "id": "bronze-dbt",
+        "from": "Bronze",
+        "to": "Dbt",
+        "label": "rows"
+      },
+      {
+        "id": "pipe-silver",
+        "from": "Pipe",
+        "to": "Silver",
+        "label": "clean rows"
+      },
+      {
+        "id": "py-silver",
+        "from": "PyJob",
+        "to": "Silver",
+        "label": "clean rows"
+      },
+      {
+        "id": "dbt-silver",
+        "from": "Dbt",
+        "to": "Silver",
+        "label": "clean rows"
+      },
+      {
+        "id": "pipe-quar",
+        "from": "Pipe",
+        "to": "Quar",
+        "label": "rows that break a rule"
+      },
+      {
+        "id": "quar-office",
+        "from": "Quar",
+        "to": "BookOffice",
+        "label": "whom to call"
+      },
+      {
+        "id": "office-db",
+        "from": "BookOffice",
+        "to": "BookingDB",
+        "label": "add the length"
+      },
+      {
+        "id": "silver-gold",
+        "from": "Silver",
+        "to": "Gold",
+        "label": "join, sum"
+      },
+      {
+        "id": "gold-metric",
+        "from": "Gold",
+        "to": "Metric",
+        "label": "columns"
+      },
+      {
+        "id": "metric-wh",
+        "from": "Metric",
+        "to": "WH",
+        "label": "measure"
+      },
+      {
+        "id": "gold-wh",
+        "from": "Gold",
+        "to": "WH",
+        "label": "rows"
+      },
+      {
+        "id": "wh-dash",
+        "from": "WH",
+        "to": "Dash",
+        "label": "answer"
+      },
+      {
+        "id": "wh-bi",
+        "from": "WH",
+        "to": "BI",
+        "label": "answer"
+      },
+      {
+        "id": "metric-bi",
+        "from": "Metric",
+        "to": "BI",
+        "label": "publish formula"
+      },
+      {
+        "id": "dash-staff",
+        "from": "Dash",
+        "to": "Staff",
+        "label": "84%"
+      },
+      {
+        "id": "bi-staff",
+        "from": "BI",
+        "to": "Staff",
+        "label": "report"
+      },
+      {
+        "id": "compare-metric",
+        "from": "Compare",
+        "to": "Metric",
+        "label": "ask by route"
+      },
+      {
+        "id": "compare-bi",
+        "from": "Compare",
+        "to": "BI",
+        "label": "ask by route"
+      },
+      {
+        "id": "uc-silver",
+        "from": "UC",
+        "to": "Silver",
+        "label": "grants, masks, comment"
+      },
+      {
+        "id": "uc-gold",
+        "from": "UC",
+        "to": "Gold",
+        "label": "grants, tags"
+      },
+      {
+        "id": "uc-bronze",
+        "from": "UC",
+        "to": "Bronze",
+        "label": "grants, masks"
+      },
+      {
+        "id": "uc-wh",
+        "from": "UC",
+        "to": "WH",
+        "label": "check the reader"
+      },
+      {
+        "id": "delreq-bronze",
+        "from": "DelReq",
+        "to": "Bronze",
+        "label": "delete, purge"
+      },
+      {
+        "id": "delreq-silver",
+        "from": "DelReq",
+        "to": "Silver",
+        "label": "delete by number"
+      },
+      {
+        "id": "repo-release",
+        "from": "Repo",
+        "to": "Release",
+        "label": "reviewed commit"
+      },
+      {
+        "id": "release-jobs",
+        "from": "Release",
+        "to": "Jobs",
+        "label": "deploy bundle"
+      },
+      {
+        "id": "release-pipe",
+        "from": "Release",
+        "to": "Pipe",
+        "label": "deploy bundle"
+      },
+      {
+        "id": "jobs-copy",
+        "from": "Jobs",
+        "to": "Copy",
+        "label": "00:10 start"
+      },
+      {
+        "id": "jobs-pipe",
+        "from": "Jobs",
+        "to": "Pipe",
+        "label": "when copy is done"
+      },
+      {
+        "id": "pipe-watch",
+        "from": "Pipe",
+        "to": "Watch",
+        "label": "plan, quality counts"
+      },
+      {
+        "id": "jobs-watch",
+        "from": "Jobs",
+        "to": "Watch",
+        "label": "runs, attempts"
+      },
+      {
+        "id": "uc-watch",
+        "from": "UC",
+        "to": "Watch",
+        "label": "lineage, audit"
+      },
+      {
+        "id": "watch-eng",
+        "from": "Watch",
+        "to": "Engineer",
+        "label": "message at night"
+      },
+      {
+        "id": "repo-eng",
+        "from": "Repo",
+        "to": "Engineer",
+        "label": "repair card"
+      },
+      {
+        "id": "eng-jobs",
+        "from": "Engineer",
+        "to": "Jobs",
+        "label": "repair run"
+      }
+    ],
+    "types": [
+      {
+        "id": "ingest",
+        "label": "Bringing In",
+        "nodes": [
+          "Copy",
+          "CDC",
+          "Connect",
+          "Bronze"
+        ]
+      },
+      {
+        "id": "prepare",
+        "label": "Preparing",
+        "nodes": [
+          "Pipe",
+          "PyJob",
+          "Dbt",
+          "Silver",
+          "Quar",
+          "Gold"
+        ]
+      },
+      {
+        "id": "answers",
+        "label": "Answers",
+        "nodes": [
+          "Metric",
+          "WH",
+          "Dash",
+          "BI",
+          "Compare"
+        ]
+      },
+      {
+        "id": "control",
+        "label": "Control",
+        "nodes": [
+          "UC",
+          "Repo",
+          "Release",
+          "Jobs",
+          "Watch",
+          "DelReq"
+        ]
+      }
+    ]
+  }
+}

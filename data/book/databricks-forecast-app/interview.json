@@ -1,0 +1,2969 @@
+{
+  "title": "Crossing Forecast: From Model to Quay Screen on Databricks — System Design",
+  "description": "Design a forecast that decides how ships are loaded, from training data to the people who correct it, built on MLflow, Unity Catalog's model registry, Lakeflow Jobs, Lakebase and Databricks Apps. The themes are leakage and honest baselines, batch or online answers, moving every caller to a new version, noticing that a model has become wrong, simultaneous corrections, writing results back to other systems and working without the platform. Based on the fictional Vessmark Ferries from the book 'DATABRICKS: Architecting Data, AI and Applications on Databricks' Platform'; product behaviour is as documented for Azure Databricks in December 2026.",
+  "requirementsDiagram": [
+    "graph LR",
+    "  Known[What was known then]",
+    "  Model[Approved model]",
+    "  Answer[Answers with a version]",
+    "  People[People correct]",
+    "  Reality[What came]",
+    "  Known --> Model",
+    "  Model --> Answer",
+    "  Answer --> People",
+    "  Reality --> Model"
+  ],
+  "capacityDiagram": [
+    "graph LR",
+    "  Cross[~21 crossings a day]",
+    "  Ahead[14 days ahead]",
+    "  Rows[~290 answers a night]",
+    "  Users[~40 people on the quay]",
+    "  Fix[~30 corrections a day]",
+    "  Cross --> Ahead",
+    "  Ahead --> Rows",
+    "  Rows --> Users",
+    "  Users --> Fix"
+  ],
+  "requirements": {
+    "functional": [
+      "Forecast lorries, cars, passengers and lane meters for every crossing in the next 14 days.",
+      "Approve, replace and roll back model versions for every caller.",
+      "Compare forecasts with arrivals, and withdraw a forecast that is no longer good.",
+      "Let quay staff correct a forecast and see each other's corrections at once.",
+      "Show the expected free deck to sellers in the system they already use.",
+      "Keep the quay working when the platform cannot be reached."
+    ],
+    "nonFunctional": [
+      "New forecast by 05:00, or yesterday's, clearly marked as old.",
+      "Better than a plain average three days ahead, or switched off.",
+      "Every answer traceable to version, inputs and time.",
+      "No correction or promise lost without somebody being told.",
+      "Lorry check-in never depends on the data platform.",
+      "Cheap to run: nothing awake that nobody is asking."
+    ]
+  },
+  "capacity": [
+    {
+      "label": "Crossings",
+      "value": "7,600 / year",
+      "note": "~21 a day on 7 routes"
+    },
+    {
+      "label": "Answers per night",
+      "value": "~290",
+      "note": "21 crossings x 14 days; ~106,000 rows a year, tiny by any measure"
+    },
+    {
+      "label": "Training rows",
+      "value": "~7,600 a year per lead time",
+      "note": "One per crossing; storing the nightly counts matters more than computing power"
+    },
+    {
+      "label": "Accuracy target",
+      "value": "8 lorries off, 3 days ahead",
+      "note": "Plain average: 13. Ten days ahead both are ~14"
+    },
+    {
+      "label": "Ship",
+      "value": "2,200 lane meters",
+      "note": "About 129 lorries of 17 m; an error of 8 lorries is 136 m, or 6%"
+    },
+    {
+      "label": "Screen",
+      "value": "~40 people, ~30 corrections a day",
+      "note": "Peak far below one write a second; correctness is the problem, not load"
+    },
+    {
+      "label": "Lakebase",
+      "value": "2 compute units",
+      "note": "~4 GB of memory, ~$87 a month at list price in Sweden Central"
+    },
+    {
+      "label": "Send-back",
+      "value": "~294 records in 2 calls",
+      "note": "Up to 200 records fit into one call"
+    }
+  ],
+  "api": [
+    {
+      "method": "GET",
+      "path": "models:/prod.quay.crossing_forecast@Champion",
+      "description": "Resolve the approved version once per run (MLflow URI).",
+      "request": "(alias in the URI)",
+      "response": "model, version: 7"
+    },
+    {
+      "method": "GET",
+      "path": "/api/crossings?from=&to=",
+      "description": "Forecast and corrections for the quay screen.",
+      "request": "(signed-in person in the front door's header)",
+      "response": "[ { crossingId, forecastM, forecastDate, modelVersion, correctionM, correctedBy, version } ]"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/crossings/{id}/correction",
+      "description": "Save a correction against the version that was seen.",
+      "request": "{ meters, reason, seenVersion: 7 }",
+      "response": "200 { version: 8 } or 409 { meters, by, version }"
+    },
+    {
+      "method": "POST",
+      "path": "/api/crossings/{id}/late-lorries",
+      "description": "Add a lorry while deck space is reserved.",
+      "request": "{ meters: 17 }",
+      "response": "201 or 409 { freeMeters: 3 }"
+    },
+    {
+      "method": "PATCH",
+      "path": "Salesforce composite upsert through a Unity Catalog connection",
+      "description": "Write the free deck by crossing key.",
+      "request": "{ allOrNone: false, records: [ { Crossing_Key__c, Free_Deck_m__c, Free_Deck_Time__c } ] }",
+      "response": "[ { success, errors } ] per record"
+    }
+  ],
+  "dataModel": [
+    {
+      "name": "nightly_count",
+      "note": "What was known each night. Append-only.",
+      "fields": [
+        {
+          "name": "crossing_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "counted_on",
+          "type": "date PK"
+        },
+        {
+          "name": "lorries_booked",
+          "type": "int"
+        },
+        {
+          "name": "meters_booked",
+          "type": "decimal"
+        }
+      ]
+    },
+    {
+      "name": "forecast_answer",
+      "note": "Every answer ever given.",
+      "fields": [
+        {
+          "name": "answer_id",
+          "type": "uuid PK"
+        },
+        {
+          "name": "crossing_id",
+          "type": "varchar"
+        },
+        {
+          "name": "given_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "model_version",
+          "type": "varchar"
+        },
+        {
+          "name": "inputs",
+          "type": "variant"
+        },
+        {
+          "name": "lorries",
+          "type": "decimal"
+        },
+        {
+          "name": "lane_meters",
+          "type": "decimal"
+        }
+      ]
+    },
+    {
+      "name": "arrival_count",
+      "note": "What came.",
+      "fields": [
+        {
+          "name": "crossing_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "lorries_came",
+          "type": "int"
+        },
+        {
+          "name": "meters_used",
+          "type": "decimal"
+        },
+        {
+          "name": "counted_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "name": "correction",
+      "note": "Lakebase: one current correction per crossing.",
+      "fields": [
+        {
+          "name": "crossing_id",
+          "type": "varchar PK"
+        },
+        {
+          "name": "meters",
+          "type": "decimal"
+        },
+        {
+          "name": "against_forecast_m",
+          "type": "decimal"
+        },
+        {
+          "name": "reason",
+          "type": "varchar"
+        },
+        {
+          "name": "entered_by",
+          "type": "varchar"
+        },
+        {
+          "name": "version",
+          "type": "int"
+        }
+      ]
+    },
+    {
+      "name": "sent_free_deck",
+      "note": "Memory of the send-back job.",
+      "fields": [
+        {
+          "name": "crossing_id",
+          "type": "varchar"
+        },
+        {
+          "name": "free_m",
+          "type": "decimal"
+        },
+        {
+          "name": "sent_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "accepted",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "name": "model_caller",
+      "note": "Who asks the model, and how they choose a version.",
+      "fields": [
+        {
+          "name": "caller",
+          "type": "varchar PK"
+        },
+        {
+          "name": "finds_version_by",
+          "type": "varchar"
+        },
+        {
+          "name": "owner",
+          "type": "varchar"
+        },
+        {
+          "name": "checked_on",
+          "type": "date"
+        }
+      ]
+    }
+  ],
+  "steps": [
+    {
+      "id": "naive",
+      "title": "1. Naive: The Notebook That Became the Forecast (the baseline)",
+      "description": [
+        "A data scientist trains a model in a notebook and runs it each morning. It writes a table that replaces yesterday's. A report shows the table, and somebody exports it to a spreadsheet for the quay.",
+        "The forecast is good, and soon it decides which ship sails and which late lorries are accepted. Then the head of freight asks three questions. Which attempt made last night's numbers? Who runs it if its author is ill? What would tell us that it has stopped being right?",
+        "Nobody can answer. The notebook changes weekly, the old answers are overwritten, and the quay manager's corrections live in a spreadsheet that the next export replaces.",
+        "On one Thursday the quay manager's correction was lost that way. The shift let twelve unbooked lorries through and five booked ones stayed behind."
+      ],
+      "view": {
+        "nodes": [
+          "Bookings",
+          "Latest",
+          "Quay",
+          "Scientist"
+        ],
+        "links": [
+          {
+            "from": "Scientist",
+            "to": "Bookings",
+            "label": "notebook reads"
+          },
+          {
+            "from": "Bookings",
+            "to": "Latest",
+            "label": "train, predict, overwrite"
+          },
+          {
+            "from": "Latest",
+            "to": "Quay",
+            "label": "exported spreadsheet"
+          }
+        ],
+        "caption": "One notebook trains, predicts and overwrites; the quay works from an exported file.",
+        "highlight": [
+          "Latest"
+        ]
+      },
+      "decisionPrompt": "The model is accurate. Why would you refuse to let the quay depend on it?",
+      "whyNow": [
+        "A model people act on is a product, and the notebook only answers the first question about it."
+      ],
+      "concepts": [
+        {
+          "term": "Model as a product",
+          "definition": "A model with an owner, tests, a record of what it learned from and a rule for taking it out of use.",
+          "whyItMatters": "A table is wrong when something in it is wrong. A model can become wrong when nothing in it has changed.",
+          "example": "A new cancellation rule made a good model bad within a month."
+        },
+        {
+          "term": "Lane meters",
+          "definition": "Deck length a vehicle needs, the unit that fills a ship.",
+          "whyItMatters": "The decision is about meters and not about accuracy in the abstract.",
+          "example": "A 17 m lorry, on a ship with 2,200 lane meters."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Freedom to try vs. duty to keep",
+          "description": "Trials need freedom because they end. Results others rely on do not end.",
+          "chosen": "Any method and library in a trial, and one path once somebody acts on the number."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Starting with the algorithm.",
+          "why": "The first failures come from overwritten answers, lost corrections and absent authors.",
+          "instead": "Start with who decides what, by when, and what they do without the number."
+        }
+      ],
+      "recap": {
+        "before": "Guesses from experience.",
+        "after": "A useful number each morning.",
+        "newRisk": "Nobody can explain, repeat, correct or retire it."
+      }
+    },
+    {
+      "id": "learn",
+      "title": "2. Train on What Was Known Then, and Beat a Plain Average",
+      "description": [
+        "A first model missed by less than a tenth of a lorry. It had read the booking count after the crossing, so it knew the answer. Trained on what is known ten days before, an honest version misses by far more.",
+        "So store the count of bookings for every crossing every night. It cannot be rebuilt later, because cancelled bookings disappear from the source. Join each training row to the count of the right night.",
+        "Then compare with a forecast that needs no training: the average of the last four same weekdays. At Vessmark the model missed by 8 lorries three days ahead and the average by 13. Ten days ahead both missed by about 14.",
+        "That table decides the scope. The model earns its keep for the first days. For the second week the head of freight stopped promising numbers to customers, and a fashionable new method was dropped because it beat nothing."
+      ],
+      "options": [
+        {
+          "name": "Trained model, judged against a plain average (default)",
+          "description": "Point-in-time training rows, held-back weeks, and both misses in the record.",
+          "pros": [
+            "Clearly better where decisions are made, three days ahead.",
+            "The comparison shows when to stop."
+          ],
+          "cons": [
+            "Needs the nightly counts from the first day.",
+            "Somebody must maintain training code."
+          ],
+          "view": {
+            "nodes": [
+              "Bookings",
+              "Counts",
+              "Arrivals",
+              "Train",
+              "MLflow",
+              "Scientist",
+              "Registry"
+            ],
+            "links": [
+              "bookings-counts",
+              "counts-train",
+              "arrivals-train",
+              "sci-mlflow",
+              "train-mlflow",
+              "train-registry"
+            ],
+            "caption": "Nightly counts and arrivals feed one training job, and every attempt is logged with both misses.",
+            "highlight": [
+              "Counts",
+              "MLflow"
+            ]
+          }
+        },
+        {
+          "name": "AI function in SQL (ai_forecast)",
+          "description": "One statement produces a forecast from history.",
+          "pros": [
+            "No model to register or retrain.",
+            "A strong baseline for many series."
+          ],
+          "cons": [
+            "Works from the history you pass, so a new cancellation rule reaches it late.",
+            "Less to explain when somebody asks why."
+          ],
+          "view": {
+            "nodes": [
+              "Arrivals",
+              "Latest",
+              "Owner"
+            ],
+            "links": [
+              {
+                "from": "Arrivals",
+                "to": "Latest",
+                "label": "ai_forecast"
+              },
+              {
+                "from": "Latest",
+                "to": "Owner",
+                "label": "numbers"
+              }
+            ],
+            "caption": "A query turns past arrivals into future ones.",
+            "highlight": [
+              "Latest"
+            ]
+          }
+        },
+        {
+          "name": "Plain average only",
+          "description": "The mean of the last four same weekdays.",
+          "pros": [
+            "Nothing to keep.",
+            "Hard to beat ten days ahead."
+          ],
+          "cons": [
+            "13 lorries off three days ahead, against 8."
+          ],
+          "view": {
+            "nodes": [
+              "Arrivals",
+              "Latest",
+              "Owner"
+            ],
+            "links": [
+              {
+                "from": "Arrivals",
+                "to": "Latest",
+                "label": "average of 4"
+              },
+              {
+                "from": "Latest",
+                "to": "Owner",
+                "label": "numbers"
+              }
+            ],
+            "caption": "Four past Thursdays predict the next one.",
+            "highlight": [
+              "Arrivals"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "Your model misses by 0.1 lorries on weeks it has never seen. Do you celebrate?",
+      "whyNow": [
+        "Everything after this step makes the model reliable. First find out whether it deserves that."
+      ],
+      "concepts": [
+        {
+          "term": "Data leakage",
+          "definition": "Training on information that was not available at the time of the decision.",
+          "whyItMatters": "The result looks excellent and fails on the first real day.",
+          "example": "'Lorries booked' read after departure is the final number."
+        },
+        {
+          "term": "Point-in-time join",
+          "definition": "Matching each example with the state known on the day of the forecast.",
+          "whyItMatters": "It makes the test as hard as reality.",
+          "example": "counted_on = departure minus 10 days."
+        },
+        {
+          "term": "Naive baseline",
+          "definition": "A forecast that needs no training.",
+          "whyItMatters": "Without it, '14 lorries off' means nothing.",
+          "example": "Ten days ahead, 'last Thursday' may still be in the future, so use the four before it."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Accuracy vs. upkeep",
+          "description": "A better method that only few can maintain costs more than a lorry or two.",
+          "chosen": "Ask how little a method leaves to keep. Equal accuracy goes to the simpler one."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Reading the accuracy that autologging writes down.",
+          "why": "It is measured on the training rows: 8.3 beside an honest 10.7.",
+          "instead": "Log the held-back miss and the baseline's miss yourself, under fixed names."
+        },
+        {
+          "trap": "Relying on table history to recreate the training data.",
+          "why": "By default old versions can be read for seven days.",
+          "instead": "Save the training rows as a table of their own and log its name."
+        }
+      ],
+      "recap": {
+        "before": "One number, no comparison.",
+        "after": "A model that beats an average where it matters, and a record that proves it.",
+        "newRisk": "It still runs when its author opens a laptop."
+      },
+      "view": {
+        "nodes": [
+          "Bookings",
+          "Counts",
+          "Arrivals",
+          "Train",
+          "MLflow",
+          "Scientist",
+          "Registry"
+        ],
+        "links": [
+          "bookings-counts",
+          "counts-train",
+          "arrivals-train",
+          "sci-mlflow",
+          "train-mlflow",
+          "train-registry"
+        ],
+        "caption": "Nightly counts and arrivals feed one training job, and every attempt is logged with both misses.",
+        "highlight": [
+          "Counts",
+          "MLflow"
+        ]
+      },
+      "probeLinks": [
+        "dbx-pit",
+        "dbx-tracking",
+        "mlflow-autolog"
+      ]
+    },
+    {
+      "id": "serve",
+      "title": "3. Every Night or Every Second?",
+      "description": [
+        "A finished model can answer in two ways. A scheduled job calculates all answers and leaves them in a table. An endpoint calculates one answer when somebody asks.",
+        "Ask when the input exists. Tonight's bookings are complete at 01:30, and nothing the quay knows at eight in the evening changes the model's inputs. So a nightly run is enough, and it fails gently: if it breaks, the last table is still there, and it is old.",
+        "The job loads the version called Champion, looks the number up once, and writes that number beside every answer. It covers the next 14 days, about 290 crossings. This is minutes of work.",
+        "An endpoint is right when the input exists only at the moment of the question, such as a price for a request that is being typed. It costs while it is awake, and it has to be updated separately."
+      ],
+      "options": [
+        {
+          "name": "Nightly job into a table (default)",
+          "description": "Score all crossings at 02:00 with the Champion version.",
+          "pros": [
+            "No machine waits for questions.",
+            "Every reader sees the same answers.",
+            "An old answer remains when a night fails."
+          ],
+          "cons": [
+            "Up to a day old.",
+            "Readers must be told the date."
+          ],
+          "view": {
+            "nodes": [
+              "Counts",
+              "Registry",
+              "Score",
+              "Answers",
+              "Latest",
+              "Duty"
+            ],
+            "links": [
+              "registry-score",
+              "counts-score",
+              "score-answers",
+              "answers-latest",
+              "score-duty"
+            ],
+            "caption": "The job loads the approved version once, appends its answers and refreshes the current view.",
+            "highlight": [
+              "Score",
+              "Answers"
+            ]
+          }
+        },
+        {
+          "name": "Serving endpoint",
+          "description": "Programs send inputs and receive a prediction.",
+          "pros": [
+            "Uses inputs from this second."
+          ],
+          "cons": [
+            "Keeps the version number it was given when Champion moves.",
+            "No answer when it is down, and a slow first answer after sleeping."
+          ],
+          "view": {
+            "nodes": [
+              "Registry",
+              "Endpoint",
+              "Quay"
+            ],
+            "links": [
+              "registry-endpoint",
+              "endpoint-quay"
+            ],
+            "caption": "A screen asks the endpoint, which serves the version it was configured with.",
+            "highlight": [
+              "Endpoint"
+            ]
+          }
+        },
+        {
+          "name": "ai_query from SQL",
+          "description": "Call the model inside a query.",
+          "pros": [
+            "Analysts can score their own lists."
+          ],
+          "cons": [
+            "Needs an endpoint behind it, with the same version problem."
+          ],
+          "view": {
+            "nodes": [
+              "Registry",
+              "Endpoint",
+              "Latest",
+              "Owner"
+            ],
+            "links": [
+              "owner-registry",
+              "registry-endpoint",
+              {
+                "from": "Endpoint",
+                "to": "Latest",
+                "label": "ai_query"
+              },
+              {
+                "from": "Latest",
+                "to": "Owner",
+                "label": "table"
+              }
+            ],
+            "caption": "A query sends rows to the endpoint and stores the result.",
+            "highlight": [
+              "Endpoint"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "Which input to this forecast exists only at the moment of the question?",
+      "whyNow": [
+        "The model is worth running. How it runs fixes its cost, its failure mode and who must be told about a new version."
+      ],
+      "concepts": [
+        {
+          "term": "Batch scoring",
+          "definition": "Calculating all answers in advance and storing them.",
+          "whyItMatters": "It turns a model into a table, with everything tables already have.",
+          "example": "~290 crossings a night, ~106,000 answers a year."
+        },
+        {
+          "term": "Alias",
+          "definition": "A name such as Champion that points to one registered version.",
+          "whyItMatters": "Callers that load by name follow an approval without a code change.",
+          "example": "The name is resolved when the model is loaded, and not again."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Freshness vs. failure mode",
+          "description": "An endpoint is as new as its input and answers nothing when it fails.",
+          "chosen": "Choose the nightly table, and run it more often before you build an endpoint."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Asking the registry for the version after scoring.",
+          "why": "If Champion moved in between, answers of version 6 are labelled 7.",
+          "instead": "Resolve the alias once, load by number and store that number."
+        },
+        {
+          "trap": "Treating READY as 'updated'.",
+          "why": "The state stays READY while the old version answers.",
+          "instead": "Watch the configuration update state, and the served-model-name header."
+        }
+      ],
+      "recap": {
+        "before": "Runs when its author does.",
+        "after": "Runs every night, with a version on each answer.",
+        "newRisk": "Approving a new version is now one click, for those who listen."
+      },
+      "view": {
+        "nodes": [
+          "Counts",
+          "Registry",
+          "Score",
+          "Answers",
+          "Latest",
+          "Duty"
+        ],
+        "links": [
+          "registry-score",
+          "counts-score",
+          "score-answers",
+          "answers-latest",
+          "score-duty"
+        ],
+        "caption": "The job loads the approved version once, appends its answers and refreshes the current view.",
+        "highlight": [
+          "Score",
+          "Answers"
+        ]
+      },
+      "probeLinks": [
+        "dbx-model-lifecycle",
+        "dbx-serving-cost"
+      ]
+    },
+    {
+      "id": "promote",
+      "title": "3a. Move Every Caller, Not Only the Alias",
+      "description": [
+        "In May the alias moved to version 7 and the nightly table followed. A trial screen at the gate asked an endpoint that still served version 6. Nothing failed. For five weeks two numbers existed for one evening.",
+        "On 15 June the screen said 121 lorries and the quay's list said 108. The man at the gate trusted the screen and sent four lorries away, and the ship sailed with room.",
+        "So approval needs a list of callers. For each, the page says how it finds its version and who moves it. A check each morning compares every endpoint's version with Champion.",
+        "Then reduce the list. The gate screen reads the table now and the endpoint is gone. The safest caller to update is one that does not exist."
+      ],
+      "parent": "serve",
+      "view": {
+        "nodes": [
+          "Owner",
+          "Registry",
+          "Score",
+          "Answers",
+          "Latest",
+          "Endpoint",
+          "Quay",
+          "Train"
+        ],
+        "links": [
+          "train-registry",
+          "owner-registry",
+          "registry-score",
+          "score-answers",
+          "answers-latest",
+          "registry-endpoint",
+          "endpoint-quay"
+        ],
+        "caption": "The alias moves the nightly job at its next run. Nobody tells the endpoint.",
+        "highlight": [
+          "Registry",
+          "Endpoint"
+        ]
+      },
+      "decisionPrompt": "You moved Champion to version 7. Which systems still answer with version 6, and how would you know?",
+      "whyNow": [
+        "Retraining will happen several times a year, and each time the company has two models for a while."
+      ],
+      "concepts": [
+        {
+          "term": "Caller inventory",
+          "definition": "The list of everything that asks a model, with how it picks a version.",
+          "whyItMatters": "The registry knows versions, not listeners.",
+          "example": "Nightly job: by name. Gate screen: fixed number 6."
+        },
+        {
+          "term": "Version in the answer",
+          "definition": "Showing or storing which version produced a number.",
+          "whyItMatters": "A mismatch becomes visible without an error.",
+          "example": "The endpoint sent 'crossing_forecast-6' in a header that nobody read."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Central approval vs. team speed",
+          "description": "An approval step delays a better model by days.",
+          "chosen": "The business owner approves, because the business bears the mistakes."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Deleting an endpoint because its usage table shows no calls.",
+          "why": "Calls are recorded only where tracking was switched on.",
+          "instead": "Switch it on, wait past a month end, and check the bill for wake-ups."
+        },
+        {
+          "trap": "Sending a new input before the new version reads it.",
+          "why": "An extra column is dropped without a word.",
+          "instead": "Test with two different values. If the answer does not change, ask why."
+        }
+      ],
+      "flows": [
+        {
+          "name": "Approve version 7",
+          "note": "One action by the owner, one check for every caller.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Train",
+                "label": "Training Job"
+              },
+              {
+                "id": "Registry",
+                "label": "Model Registry (Unity Catalog)"
+              },
+              {
+                "id": "Owner",
+                "label": "Forecast Owner (Head of Freight)"
+              },
+              {
+                "id": "Score",
+                "label": "Nightly Scoring Job"
+              },
+              {
+                "id": "Endpoint",
+                "label": "Model Serving Endpoint"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Train",
+                "to": "Registry",
+                "arrow": "->>",
+                "label": "register version 7 with both misses"
+              },
+              {
+                "from": "Owner",
+                "to": "Registry",
+                "arrow": "->>",
+                "label": "approve, Champion points to 7"
+              },
+              {
+                "from": "Score",
+                "to": "Registry",
+                "arrow": "->>",
+                "label": "02:00 resolve Champion"
+              },
+              {
+                "from": "Registry",
+                "to": "Score",
+                "arrow": "-->>",
+                "label": "version 7"
+              },
+              {
+                "type": "alt",
+                "label": "endpoint still on the caller list",
+                "messages": [
+                  {
+                    "from": "Owner",
+                    "to": "Endpoint",
+                    "arrow": "->>",
+                    "label": "update to version 7, wait until the update is finished"
+                  }
+                ],
+                "else": {
+                  "label": "all callers read the table",
+                  "messages": [
+                    {
+                      "from": "Owner",
+                      "to": "Endpoint",
+                      "arrow": "->>",
+                      "label": "delete"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Registry"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Version 7 misses more than version 6 in its first week",
+          "expectedBehavior": "Champion moves back to 6, and the next nightly run follows.",
+          "mitigation": "Keep the previous version registered, and compare both on the same crossings before approval."
+        }
+      ],
+      "recap": {
+        "before": "An alias that some callers ignore.",
+        "after": "A short list of callers, and a check each morning.",
+        "newRisk": "Every caller agrees on a number that may still be wrong."
+      },
+      "probeLinks": [
+        "dbx-update-endpoint",
+        "dbx-multi-model",
+        "dbx-model-lifecycle"
+      ]
+    },
+    {
+      "id": "watch",
+      "title": "4. Notice That the World Has Moved",
+      "description": [
+        "On 1 September freight sales tried a new rule: cancel free of charge until two hours before departure. On 1 October the forecast said 97 lorries and 81 came. The model was unchanged, and so were its inputs. What a booking meant had changed.",
+        "The team could not see since when, because each night had replaced the last. Somebody copied two months of answers out of sixty exported files. Now answers are only added, each with its version, its time and its inputs.",
+        "Compare answers with arrivals at a fixed distance, three days ahead, and keep two averages. The miss ignores the sign and rose from 8 to 17. The lean keeps the sign and rose from 2 to 15. When nearly every error points the same way, something has happened that the model does not know.",
+        "One named owner decides. The rule is written beforehand: above twelve lorries for two weeks, or worse than the plain average for four, and the forecast for that route is withdrawn. Retraining alone brought 14. With the cancellation rule as an input it came down to 9."
+      ],
+      "view": {
+        "nodes": [
+          "Score",
+          "Answers",
+          "Arrivals",
+          "CheckIn",
+          "Monitor",
+          "Owner",
+          "Latest",
+          "Registry"
+        ],
+        "links": [
+          "owner-registry",
+          "registry-score",
+          "score-answers",
+          "answers-latest",
+          "answers-monitor",
+          "arrivals-monitor",
+          "monitor-owner",
+          "checkin-arrivals"
+        ],
+        "caption": "Append-only answers meet the counted arrivals, and one owner acts on the difference.",
+        "highlight": [
+          "Answers",
+          "Monitor"
+        ]
+      },
+      "decisionPrompt": "No input has drifted and the error has doubled. What kind of change is this, and who in the company already knows about it?",
+      "whyNow": [
+        "A model in production decays by default. Only a comparison with reality shows it."
+      ],
+      "concepts": [
+        {
+          "term": "Concept drift",
+          "definition": "The relation between inputs and result changes while the inputs look the same.",
+          "whyItMatters": "Statistical tests on inputs stay calm.",
+          "example": "Same bookings, fewer arrivals, after the free-cancellation trial."
+        },
+        {
+          "term": "Lean and miss",
+          "definition": "The average signed error, and the average size of the error.",
+          "whyItMatters": "Chance scatters and a missing cause pushes one way.",
+          "example": "September: lean 15, miss 17."
+        },
+        {
+          "term": "Withdrawal rule",
+          "definition": "A limit agreed in advance at which the forecast stops.",
+          "whyItMatters": "Under pressure everybody finds a reason to wait another week.",
+          "example": "Worse than a plain average for four weeks."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Automatic retraining vs. a person",
+          "description": "Retraining learns the new world slowly and hides the cause.",
+          "chosen": "Alert the owner first. Retrain after somebody has named what changed."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Attaching an alarm to a drift index on few rows.",
+          "why": "With 30 crossings a month an index at 0.2 fired in 97 of 100 months in which nothing had changed.",
+          "instead": "Count your rows first, and watch the error itself."
+        },
+        {
+          "trap": "An inner join between answers and arrivals.",
+          "why": "Crossings without a count vanish, and a fine average rests on eleven ships.",
+          "instead": "Use a left join, and show 'crossings' beside 'counted'."
+        }
+      ],
+      "flows": [
+        {
+          "name": "The week the forecast stopped",
+          "note": "The fallback is a plain average, marked as such.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Score",
+                "label": "Nightly Scoring Job"
+              },
+              {
+                "id": "Answers",
+                "label": "Forecast Answers (append-only)"
+              },
+              {
+                "id": "Arrivals",
+                "label": "Arrival Counts"
+              },
+              {
+                "id": "Monitor",
+                "label": "Miss & Lean Monitor"
+              },
+              {
+                "id": "Owner",
+                "label": "Forecast Owner (Head of Freight)"
+              },
+              {
+                "id": "Latest",
+                "label": "Current Forecast"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Score",
+                "to": "Answers",
+                "arrow": "->>",
+                "label": "append with version, time, inputs"
+              },
+              {
+                "from": "Arrivals",
+                "to": "Monitor",
+                "arrow": "->>",
+                "label": "lorries that came"
+              },
+              {
+                "from": "Answers",
+                "to": "Monitor",
+                "arrow": "->>",
+                "label": "answers given 3 days ahead"
+              },
+              {
+                "from": "Monitor",
+                "to": "Monitor",
+                "arrow": "->>",
+                "label": "miss and lean per route"
+              },
+              {
+                "type": "alt",
+                "label": "within the limit",
+                "messages": [
+                  {
+                    "from": "Monitor",
+                    "to": "Owner",
+                    "arrow": "-->>",
+                    "label": "weekly page, no action"
+                  }
+                ],
+                "else": {
+                  "label": "above the limit for two weeks",
+                  "messages": [
+                    {
+                      "from": "Monitor",
+                      "to": "Owner",
+                      "arrow": "->>",
+                      "label": "call, miss 17, lean 15"
+                    },
+                    {
+                      "from": "Owner",
+                      "to": "Latest",
+                      "arrow": "->>",
+                      "label": "show plain average for this route, marked"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Monitor"
+          ]
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "A competitor opens a parallel route and hauliers begin to book on both, cancelling one",
+          "detection": "More late cancellations, and a lean in one direction on one route",
+          "attractor": "A booking stops being an intention and becomes an option. The same count now means fewer lorries.",
+          "business": "Keep the deck plan honest while the market tests prices.",
+          "residue": "Already survived. The lean monitor was built for the company's own cancellation trial. It sees the one-sided error, the route falls back to the average, and the cancellation rate enters as an input.",
+          "components": [
+            "Monitor",
+            "Answers",
+            "Counts",
+            "Owner"
+          ],
+          "group": "Competitors",
+          "survived": true
+        },
+        {
+          "stressor": "A border strike closes one harbor for two weeks and traffic moves to other routes",
+          "detection": "News first, then arrivals far outside any range on two routes",
+          "attractor": "History stops being a guide. For a while people on the telephone know more than any table.",
+          "business": "Plan ships by hand without teaching the model that strikes are normal.",
+          "residue": "The owner can withdraw single routes, corrections are kept with their reason, and training excludes marked weeks.",
+          "components": [
+            "Owner",
+            "Latest",
+            "Lakebase",
+            "Train"
+          ],
+          "group": "Society"
+        }
+      ],
+      "recap": {
+        "before": "Answers overwritten each night.",
+        "after": "A history of answers, two averages and a rule for stopping.",
+        "newRisk": "People at the quay know things the model does not, and cannot tell it."
+      },
+      "probeLinks": [
+        "dbx-profiling",
+        "dbx-table-history"
+      ]
+    },
+    {
+      "id": "screen",
+      "title": "5. Put It on a Screen That Takes Corrections",
+      "description": [
+        "About forty people use the forecast from four in the morning, and they correct it around thirty times a day. A haulier phones with 90 more meters. In the old spreadsheet that correction lived until the next export.",
+        "Analytical tables suit whole nights and not single entries that others must see at once. So the forecast is copied into Lakebase, Databricks' Postgres, by a synced table. Corrections go into a second table beside it, and the screen shows both numbers.",
+        "For every fact, name the side on which it may change. The forecast changes only in the tables. Corrections change only in Lakebase. A job carries them back at one, before the next forecast, so the model and the analysts see them.",
+        "Mind what does not travel. Row filters and masks of the catalog do not apply in Postgres, and lineage ends at the synced table. Access rules have to be written again on that side."
+      ],
+      "options": [
+        {
+          "name": "Databricks App with Lakebase (default)",
+          "description": "A company template: synced table, entries table, sign-in from the workspace.",
+          "pros": [
+            "Single sign-on, and data close to the tables.",
+            "One supported way for the next screen as well."
+          ],
+          "cons": [
+            "You run an application now, with hours and a phone number.",
+            "Only for people with an identity in the company's account."
+          ],
+          "view": {
+            "nodes": [
+              "Latest",
+              "Lakebase",
+              "App",
+              "Quay",
+              "Back",
+              "Counts"
+            ],
+            "links": [
+              "latest-lakebase",
+              "app-lakebase",
+              "app-quay",
+              "lakebase-back",
+              "back-counts"
+            ],
+            "caption": "The forecast goes out through a synced table, and corrections come back through a nightly job.",
+            "highlight": [
+              "Lakebase",
+              "App"
+            ]
+          }
+        },
+        {
+          "name": "App writing to an analytical table",
+          "description": "Save corrections through a SQL warehouse.",
+          "pros": [
+            "One store less."
+          ],
+          "cons": [
+            "A warehouse must be awake, and single-row updates are slow.",
+            "Two writers at once conflict or overwrite."
+          ],
+          "view": {
+            "nodes": [
+              "Latest",
+              "App",
+              "Quay"
+            ],
+            "links": [
+              "app-quay",
+              {
+                "from": "App",
+                "to": "Latest",
+                "label": "UPDATE through warehouse"
+              }
+            ],
+            "caption": "The app reads and updates the forecast table directly.",
+            "highlight": [
+              "App"
+            ]
+          }
+        },
+        {
+          "name": "Web application outside Databricks",
+          "description": "A web team builds it with its own database.",
+          "pros": [
+            "Suits outsiders, and round-the-clock teams."
+          ],
+          "cons": [
+            "A second sign-in, and a second place for access rules.",
+            "The data has to be delivered and its age shown."
+          ],
+          "view": {
+            "nodes": [
+              "Latest",
+              "Web",
+              "Quay"
+            ],
+            "links": [
+              {
+                "from": "Latest",
+                "to": "Web",
+                "label": "nightly delivery"
+              },
+              {
+                "from": "Web",
+                "to": "Quay",
+                "label": "screen"
+              }
+            ],
+            "caption": "Another platform serves the screen and receives the forecast each night.",
+            "highlight": [
+              "Web"
+            ]
+          }
+        }
+      ],
+      "decisionPrompt": "The forecast says 1,980 m and the quay knows it is 2,070 m. Where is the 2,070 stored, and who may overwrite it?",
+      "whyNow": [
+        "With a watched forecast, the next loss is knowledge that stays on the quay."
+      ],
+      "concepts": [
+        {
+          "term": "Synced table",
+          "definition": "A read-only copy of a lakehouse table kept in Postgres by the platform.",
+          "whyItMatters": "It removes the copy program, not the question of age.",
+          "example": "Trigger it when the forecast changes, not by the clock."
+        },
+        {
+          "term": "System of record per fact",
+          "definition": "Each fact has exactly one side that may change it.",
+          "whyItMatters": "Two writable copies always diverge.",
+          "example": "Forecast: tables. Correction: Lakebase. Timetable: booking system."
+        },
+        {
+          "term": "App identity vs. person",
+          "definition": "The app signs in to the database as itself and learns the person's name from a header.",
+          "whyItMatters": "The database can vouch only for the app.",
+          "example": "Write the name from the front door, never from the form."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Near the data vs. near the users",
+          "description": "An app on the platform is quick to build and shares the platform's outages.",
+          "chosen": "Use it for signed-in staff who can work from paper for an hour, and for nobody else."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Showing the time of the last sync.",
+          "why": "It says when somebody copied, not what. A late forecast is punctually copied old.",
+          "instead": "Make the forecast's own date a column and print it."
+        },
+        {
+          "trap": "Caching 'my crossings' by date only.",
+          "why": "The second person gets the first person's rows.",
+          "instead": "Put the person into the key of everything that depends on the person."
+        }
+      ],
+      "bottlenecks": [
+        {
+          "issue": "A transaction left open holds up the nightly swap of the synced copy, and every query waits behind it.",
+          "mitigation": "Short transactions, and an idle-in-transaction timeout on the app's role."
+        },
+        {
+          "issue": "The default size bills around the clock.",
+          "mitigation": "Start at 2 compute units, about $87 a month at list price, instead of the 8 that a new project begins with (about $348)."
+        }
+      ],
+      "recap": {
+        "before": "Corrections in a spreadsheet.",
+        "after": "One screen, one place for each fact, and corrections that reach the model.",
+        "newRisk": "Two people now correct the same crossing."
+      },
+      "view": {
+        "nodes": [
+          "Latest",
+          "Lakebase",
+          "App",
+          "Quay",
+          "Back",
+          "Counts"
+        ],
+        "links": [
+          "latest-lakebase",
+          "app-lakebase",
+          "app-quay",
+          "lakebase-back",
+          "back-counts"
+        ],
+        "caption": "The forecast goes out through a synced table, and corrections come back through a nightly job.",
+        "highlight": [
+          "Lakebase",
+          "App"
+        ]
+      },
+      "probeLinks": [
+        "dbx-synced-tables",
+        "dbx-scale-zero",
+        "dbx-app-auth",
+        "dbx-app-zero"
+      ]
+    },
+    {
+      "id": "correct",
+      "title": "6. Tell the Slower Person",
+      "description": [
+        "In the shared file, one colleague opened it at 13:40, another added 45 meters at 13:50, and the first saved at 14:10. The correction was gone and nobody was told. A database does not fix this by itself. Both updates are valid and the last one wins.",
+        "Give each correction a version, and let every change name the version the person saw. If somebody was faster, no row matches. The trap is that the database answers 'UPDATE 0', which is not an error. The program has to count the rows and show both numbers.",
+        "A version protects one row. Two people who each add a 17 m lorry to the last 20 m change different rows. They have to hold the same thing first, which is the row of the crossing.",
+        "After a broken connection, read before you blame. The second attempt may fail because the first one arrived."
+      ],
+      "view": {
+        "nodes": [
+          "Quay",
+          "App",
+          "Lakebase",
+          "Back",
+          "Counts"
+        ],
+        "links": [
+          "app-lakebase",
+          "app-quay",
+          "lakebase-back",
+          "back-counts"
+        ],
+        "caption": "Each correction carries a version, and the app reports a lost race instead of hiding it.",
+        "highlight": [
+          "Lakebase",
+          "App"
+        ]
+      },
+      "decisionPrompt": "Two people press Save on the same correction. Both screens say 'Saved'. Which line of code is missing?",
+      "whyNow": [
+        "Thirty corrections a day by forty people make simultaneous edits ordinary."
+      ],
+      "concepts": [
+        {
+          "term": "Optimistic concurrency",
+          "definition": "Change a row only if it is still the version that was read.",
+          "whyItMatters": "Nobody waits, and the loser is told.",
+          "example": "WHERE crossing_id = ... AND version = 7"
+        },
+        {
+          "term": "Pessimistic lock",
+          "definition": "Reserve a shared row before deciding.",
+          "whyItMatters": "It is needed when the rule spans several rows.",
+          "example": "SELECT free_meters ... FOR UPDATE, then insert the late lorry."
+        },
+        {
+          "term": "Ambiguous failure",
+          "definition": "The connection broke, and the write may or may not have arrived.",
+          "whyItMatters": "A blind retry reports a conflict with yourself.",
+          "example": "Read the row, compare your own name and value, then decide."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Lock vs. version",
+          "description": "Locks are simple and can leave others waiting. Versions never wait and need a good message.",
+          "chosen": "Use versions for corrections and a short lock for the last meters of deck."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Treating 'no error' as 'saved'.",
+          "why": "UPDATE 0 is a successful command that changed nothing.",
+          "instead": "Check the returned row, and show both numbers."
+        },
+        {
+          "trap": "Locking in one program only.",
+          "why": "A second program that skips the lock still overfills the deck.",
+          "instead": "Put the rule where every writer passes, and list the writers."
+        }
+      ],
+      "flows": [
+        {
+          "name": "Two corrections in one minute",
+          "note": "The second person decides with both numbers in view.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Quay",
+                "label": "Quay Staff"
+              },
+              {
+                "id": "App",
+                "label": "Quay Screen (Databricks App)"
+              },
+              {
+                "id": "Lakebase",
+                "label": "Lakebase (Postgres)"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Quay",
+                "to": "App",
+                "arrow": "->>",
+                "label": "60 m instead of 45, seen at version 7"
+              },
+              {
+                "from": "App",
+                "to": "Lakebase",
+                "arrow": "->>",
+                "label": "update where version = 7"
+              },
+              {
+                "type": "alt",
+                "label": "one row changed",
+                "messages": [
+                  {
+                    "from": "Lakebase",
+                    "to": "App",
+                    "arrow": "-->>",
+                    "label": "version 8"
+                  },
+                  {
+                    "from": "App",
+                    "to": "Quay",
+                    "arrow": "-->>",
+                    "label": "saved"
+                  }
+                ],
+                "else": {
+                  "label": "no row changed",
+                  "messages": [
+                    {
+                      "from": "App",
+                      "to": "Lakebase",
+                      "arrow": "->>",
+                      "label": "read the current row"
+                    },
+                    {
+                      "from": "Lakebase",
+                      "to": "App",
+                      "arrow": "-->>",
+                      "label": "30 m, version 8, by a colleague"
+                    },
+                    {
+                      "from": "App",
+                      "to": "Quay",
+                      "arrow": "-->>",
+                      "label": "show 30 and 60, ask again"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Lakebase"
+          ]
+        }
+      ],
+      "recap": {
+        "before": "The last one to save wins.",
+        "after": "The slower person is told and decides.",
+        "newRisk": "Sellers need the number too, in a system you do not own."
+      },
+      "probeLinks": [
+        "pg-isolation",
+        "pg-locking"
+      ]
+    },
+    {
+      "id": "sendback",
+      "title": "7. Send a Number Into Somebody Else's System",
+      "description": [
+        "Freight sellers live in Salesforce. A nightly job writes the deck expected to stay free on each crossing. In the trial a seller promised 102 meters by telephone and changed 240 to 138 by hand. The night wrote 240 again, a colleague sold it, and four lorries stayed behind.",
+        "Every run had succeeded. The job compared tonight's number with its own last one and saw no change. What it lacked was a look at the target.",
+        "So compare three numbers: what I sent last, what stands there now, and what I want to write. If the target differs from what I sent, somebody has been there, and the job asks before it writes.",
+        "Above all, give each field one writer. Promises by phone now have a field of their own with an end date. A person on the receiving side owns the copy together with the sender, and has agreed to it in writing."
+      ],
+      "view": {
+        "nodes": [
+          "Latest",
+          "Send",
+          "Sent",
+          "CRM",
+          "Sales"
+        ],
+        "links": [
+          "latest-send",
+          "send-sent",
+          "send-crm",
+          "crm-sales",
+          "sales-crm"
+        ],
+        "caption": "The job reads the target and its own memory before it writes, and never touches the sellers' field.",
+        "highlight": [
+          "Send",
+          "Sent"
+        ]
+      },
+      "decisionPrompt": "Your job succeeded on all 294 crossings and a seller's promise is gone. What did it not look at?",
+      "whyNow": [
+        "The number is trusted enough to leave the platform, where the catalog no longer sees what happens to it."
+      ],
+      "concepts": [
+        {
+          "term": "Reverse ETL",
+          "definition": "Writing analytical results into operational systems.",
+          "whyItMatters": "A green run on one side can be damage on the other.",
+          "example": "Free deck per crossing, upserted by key."
+        },
+        {
+          "term": "Three-way comparison",
+          "definition": "Last sent, present there, new.",
+          "whyItMatters": "It separates 'changed by us' from 'changed by them'.",
+          "example": "240 sent, 138 there, 240 new: ask first."
+        },
+        {
+          "term": "Intent record",
+          "definition": "Write down what you are about to send before sending it.",
+          "whyItMatters": "After a crash you can recognize your own value in the target.",
+          "example": "An open line in the memory explains the unexpected number."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "Push vs. pull",
+          "description": "Sellers will not open a second screen, but a pushed copy needs an owner on both sides.",
+          "chosen": "Push one field with a time stamp. Everything else stays on the platform behind a link."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Trusting status 200.",
+          "why": "A batch call can succeed while single records are refused.",
+          "instead": "Count successes per record, and call the engineer above five refusals."
+        },
+        {
+          "trap": "Emptying what is missing tonight.",
+          "why": "An empty source table then empties two weeks of crossings.",
+          "instead": "Stop above a limit of changes, and leave departed ships alone."
+        }
+      ],
+      "flows": [
+        {
+          "name": "Three numbers before one write",
+          "note": "The unusual case stops, and the ordinary one is safe to repeat.",
+          "sequence": {
+            "participants": [
+              {
+                "id": "Latest",
+                "label": "Current Forecast"
+              },
+              {
+                "id": "Send",
+                "label": "Send-Back Job"
+              },
+              {
+                "id": "Sent",
+                "label": "Sent-Values Memory"
+              },
+              {
+                "id": "CRM",
+                "label": "Salesforce"
+              },
+              {
+                "id": "Sales",
+                "label": "Freight Sellers"
+              }
+            ],
+            "messages": [
+              {
+                "from": "Latest",
+                "to": "Send",
+                "arrow": "->>",
+                "label": "tonight, 240 m"
+              },
+              {
+                "from": "Send",
+                "to": "Sent",
+                "arrow": "->>",
+                "label": "last accepted value"
+              },
+              {
+                "from": "Sent",
+                "to": "Send",
+                "arrow": "-->>",
+                "label": "240 m"
+              },
+              {
+                "from": "Send",
+                "to": "CRM",
+                "arrow": "->>",
+                "label": "read the field"
+              },
+              {
+                "type": "alt",
+                "label": "field equals what I sent",
+                "messages": [
+                  {
+                    "from": "Send",
+                    "to": "Sent",
+                    "arrow": "->>",
+                    "label": "note intent"
+                  },
+                  {
+                    "from": "Send",
+                    "to": "CRM",
+                    "arrow": "->>",
+                    "label": "upsert 240 m with time"
+                  },
+                  {
+                    "from": "CRM",
+                    "to": "Send",
+                    "arrow": "-->>",
+                    "label": "accepted, per record"
+                  },
+                  {
+                    "from": "Send",
+                    "to": "Sent",
+                    "arrow": "->>",
+                    "label": "mark accepted"
+                  }
+                ],
+                "else": {
+                  "label": "field differs",
+                  "messages": [
+                    {
+                      "from": "Send",
+                      "to": "Sales",
+                      "arrow": "->>",
+                      "label": "138 stands there, who changed it?"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "highlight": [
+            "Send"
+          ]
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "The connection drops after the first batch of 200",
+          "expectedBehavior": "The job sends the same values again under the same keys.",
+          "mitigation": "Upserts by key are safe to repeat. Messages and notes are not, so switch automatic retries off for those."
+        },
+        {
+          "scenario": "The forecast is withdrawn for a route",
+          "expectedBehavior": "Fields that still hold our value are emptied, and the others go to a person.",
+          "mitigation": "Practise the withdrawal before the first release."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "The sales department switches to a new customer system within a year",
+          "detection": "A project announcement and a date",
+          "attractor": "The place where sellers look moves, along with every habit built around one field.",
+          "business": "Keep promises and forecasts apart during the change.",
+          "residue": "Only the connection and the field names live in the send-back job. Comparison, memory, limits and the two-owner agreement carry over, and both targets run in parallel until they agree.",
+          "components": [
+            "Send",
+            "Sent",
+            "CRM"
+          ],
+          "group": "Suppliers"
+        }
+      ],
+      "recap": {
+        "before": "Numbers read aloud by telephone.",
+        "after": "One owned field, and a job that looks before it writes.",
+        "newRisk": "Many people now depend on a platform that can be unreachable."
+      },
+      "probeLinks": [
+        "dbx-http",
+        "dbx-external-lineage"
+      ]
+    },
+    {
+      "id": "degrade",
+      "title": "8. Decide What Must Work Without Databricks",
+      "description": [
+        "On a Sunday afternoon a wrong rule in the company's own network cut off Databricks for four hours. The platform ran perfectly and the quay's screen was blank. The engineers for data were not on duty.",
+        "Lorries were still checked in, because that screen belongs to the booking system with its own database and people around the clock. That was luck. A month later somebody proposed to rebuild check-in on Databricks, and the answer was no.",
+        "Ask of each application what it needs at the moment of use. Results can be delivered beforehand. At noon the next two days go to paper, and the forecast carries its date so that an old one is recognized.",
+        "Then agree on the clock. If the forecast is not finished at five, a message goes out and the quay uses yesterday's, marked as old. For the best lane at check-in, calculate here and send the answer there."
+      ],
+      "view": {
+        "nodes": [
+          "Score",
+          "Latest",
+          "Paper",
+          "Quay",
+          "App",
+          "Lakebase",
+          "CheckIn",
+          "Duty",
+          "Answers",
+          "Arrivals"
+        ],
+        "links": [
+          "score-answers",
+          "answers-latest",
+          "latest-lakebase",
+          "app-lakebase",
+          "app-quay",
+          "latest-paper",
+          "paper-quay",
+          "checkin-quay",
+          "checkin-arrivals",
+          "score-duty"
+        ],
+        "caption": "Check-in never depends on the platform, and the quay has the next two days on paper.",
+        "highlight": [
+          "Paper",
+          "CheckIn"
+        ]
+      },
+      "decisionPrompt": "Databricks is healthy and nobody can reach it until 18:00. Which of your screens must still work, and what do people do at the others?",
+      "whyNow": [
+        "Each new reader raised the price of an outage without anybody deciding it."
+      ],
+      "concepts": [
+        {
+          "term": "Needed at use vs. delivered beforehand",
+          "definition": "Whether a dependency must answer now or already has.",
+          "whyItMatters": "Delivered results survive every kind of outage.",
+          "example": "The noon list still helped at five."
+        },
+        {
+          "term": "Graceful staleness",
+          "definition": "An old answer that says it is old.",
+          "whyItMatters": "It is usually better than none, and dangerous when unmarked.",
+          "example": "'Forecast of Saturday 02:00' in red."
+        },
+        {
+          "term": "Placement test",
+          "definition": "Does this application have to go on while the data platform is stopped?",
+          "whyItMatters": "If yes, including nights without engineers, build it elsewhere.",
+          "example": "Check-in: elsewhere. Correction screen: here."
+        }
+      ],
+      "tradeoffs": [
+        {
+          "name": "One platform vs. independent failure",
+          "description": "Building everything in one place is cheaper until it stops in one place.",
+          "chosen": "Share data, not fate. Keep round-the-clock work on systems with round-the-clock people."
+        }
+      ],
+      "traps": [
+        {
+          "trap": "Reading the supplier's availability promise as your own.",
+          "why": "It does not cover your network, your app or a job that failed.",
+          "instead": "Write your own promise: hours, phone number and fallback."
+        },
+        {
+          "trap": "Testing the fallback on paper only.",
+          "why": "Printers, routes and habits decay.",
+          "instead": "Work from the noon list for one hour each quarter."
+        }
+      ],
+      "failureDrills": [
+        {
+          "scenario": "Network rule blocks the platform on a Sunday",
+          "expectedBehavior": "Check-in continues. The quay works from the printed list and adds late lorries by hand.",
+          "mitigation": "Alert from outside the platform, since the platform saw nothing wrong."
+        },
+        {
+          "scenario": "The region's storage fails overnight",
+          "expectedBehavior": "No new forecast. Jobs with a repair card are restarted first.",
+          "mitigation": "In a trial the forecast returned in an empty workspace in 3 h 50 min. Secrets in an outside vault save almost half of that."
+        }
+      ],
+      "stressors": [
+        {
+          "stressor": "Customers begin to expect a guaranteed place at check-in, decided in seconds",
+          "detection": "Contract terms, and queues at the gate",
+          "attractor": "A planning aid becomes part of a promise made at the barrier. Ten minutes of silence now cost a sailing.",
+          "business": "Use the forecast at the gate without tying the gate to the platform.",
+          "residue": "Already survived in structure. Check-in stays in the booking system, the platform sends the best lane beforehand, and the gate falls back to its own rule.",
+          "components": [
+            "CheckIn",
+            "Latest",
+            "Score"
+          ],
+          "group": "Customers",
+          "survived": true
+        }
+      ],
+      "recap": {
+        "before": "Everything depended on one platform, by accident.",
+        "after": "A deliberate split, with paper, dates and a promise.",
+        "newRisk": "The open question is people: who owns the forecast next year?"
+      },
+      "probeLinks": [
+        "dbx-dr"
+      ]
+    }
+  ],
+  "finalDesign": {
+    "title": "Final Design",
+    "description": "Nightly counts and arrivals train a model that must beat an average. An approved version scores all crossings each night into an append-only table that is compared with reality. Lakebase and an app carry corrections, a careful job feeds Salesforce, and paper and the booking system keep the quay working when the platform is out of reach.",
+    "view": {
+      "nodes": [
+        "Bookings",
+        "Counts",
+        "Arrivals",
+        "CheckIn",
+        "Scientist",
+        "MLflow",
+        "Train",
+        "Registry",
+        "Owner",
+        "Score",
+        "Answers",
+        "Latest",
+        "Monitor",
+        "Duty",
+        "Lakebase",
+        "App",
+        "Back",
+        "Quay",
+        "Send",
+        "Sent",
+        "CRM",
+        "Sales",
+        "Paper"
+      ],
+      "links": [
+        "bookings-counts",
+        "counts-train",
+        "arrivals-train",
+        "sci-mlflow",
+        "train-mlflow",
+        "train-registry",
+        "owner-registry",
+        "registry-score",
+        "counts-score",
+        "score-answers",
+        "answers-latest",
+        "answers-monitor",
+        "arrivals-monitor",
+        "monitor-owner",
+        "latest-lakebase",
+        "app-lakebase",
+        "app-quay",
+        "lakebase-back",
+        "back-counts",
+        "latest-send",
+        "send-sent",
+        "send-crm",
+        "crm-sales",
+        "sales-crm",
+        "latest-paper",
+        "paper-quay",
+        "checkin-arrivals",
+        "score-duty"
+      ],
+      "caption": "The model learns from counts, answers every night, is judged by arrivals and corrected by people."
+    }
+  },
+  "satisfies": {
+    "functional": [
+      {
+        "requirement": "Forecast for 14 days",
+        "how": "Point-in-time training and a nightly scoring job.",
+        "steps": [
+          "learn",
+          "serve"
+        ]
+      },
+      {
+        "requirement": "Approve and roll back everywhere",
+        "how": "Champion alias, caller list and a morning check.",
+        "steps": [
+          "promote"
+        ]
+      },
+      {
+        "requirement": "Notice and withdraw",
+        "how": "Append-only answers, miss and lean, and a written limit.",
+        "steps": [
+          "watch"
+        ]
+      },
+      {
+        "requirement": "Visible corrections",
+        "how": "Lakebase with versions, shown beside the forecast.",
+        "steps": [
+          "screen",
+          "correct"
+        ]
+      },
+      {
+        "requirement": "Free deck for sellers",
+        "how": "Send-back job with three-way comparison and separate fields.",
+        "steps": [
+          "sendback"
+        ]
+      },
+      {
+        "requirement": "Work without the platform",
+        "how": "Noon export, and check-in in the booking system.",
+        "steps": [
+          "degrade"
+        ]
+      }
+    ],
+    "nonFunctional": [
+      {
+        "requirement": "On time or marked old",
+        "how": "Message at 05:00, and the forecast's own date on every screen.",
+        "steps": [
+          "serve",
+          "degrade"
+        ]
+      },
+      {
+        "requirement": "Better than an average",
+        "how": "Baseline logged beside each attempt and watched in production.",
+        "steps": [
+          "learn",
+          "watch"
+        ]
+      },
+      {
+        "requirement": "Traceable answers",
+        "how": "Version, inputs and time stored per row.",
+        "steps": [
+          "serve",
+          "watch"
+        ]
+      },
+      {
+        "requirement": "No silent loss of entries",
+        "how": "Version check, row lock and one writer per field.",
+        "steps": [
+          "correct",
+          "sendback"
+        ]
+      },
+      {
+        "requirement": "Independent check-in",
+        "how": "Placement test, with results delivered beforehand.",
+        "steps": [
+          "degrade"
+        ]
+      },
+      {
+        "requirement": "Nothing idle",
+        "how": "Batch instead of an endpoint, and a small Lakebase size.",
+        "steps": [
+          "serve",
+          "screen"
+        ]
+      }
+    ]
+  },
+  "technologyChoices": [
+    {
+      "concern": "Experiments and registry (this design: MLflow + Unity Catalog)",
+      "steps": [
+        "learn",
+        "promote"
+      ],
+      "selfHosted": [
+        {
+          "name": "MLflow",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "DVC",
+          "icon": "assets/tech-icons/dvc.png"
+        },
+        {
+          "name": "Kubeflow",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "SageMaker Model Registry",
+            "icon": "assets/tech-icons/Arch_Amazon-SageMaker-AI_64.png"
+          },
+          {
+            "name": "SageMaker",
+            "icon": "assets/tech-icons/Arch_Amazon-SageMaker-AI_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Vertex AI Model Registry",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          },
+          {
+            "name": "Vertex AI",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Machine Learning",
+            "icon": "assets/tech-icons/10166-icon-service-Machine-Learning.svg"
+          },
+          {
+            "name": "Azure Databricks",
+            "icon": "assets/tech-icons/10787-icon-service-Azure-Databricks.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "MLflow is open source, so the record can move. Permissions and aliases in the catalog have to be rebuilt.",
+        "A registry knows versions. The list of callers stays your own work."
+      ],
+      "makesIrrelevant": "A registry with aliases removes version numbers from code."
+    },
+    {
+      "concern": "Scoring (this design: nightly job)",
+      "steps": [
+        "serve"
+      ],
+      "selfHosted": [
+        {
+          "name": "Apache Spark",
+          "icon": "assets/tech-icons/spark.png"
+        },
+        {
+          "name": "Apache Airflow",
+          "icon": "assets/tech-icons/airflow.png"
+        },
+        {
+          "name": "BentoML",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "SageMaker Processing",
+            "icon": "assets/tech-icons/Arch_Amazon-SageMaker-AI_64.png"
+          },
+          {
+            "name": "SageMaker Endpoints",
+            "icon": "assets/tech-icons/Arch_Amazon-SageMaker-AI_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Vertex AI Pipelines",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          },
+          {
+            "name": "Vertex AI Prediction",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Databricks",
+            "icon": "assets/tech-icons/10787-icon-service-Azure-Databricks.svg"
+          },
+          {
+            "name": "Azure Machine Learning",
+            "icon": "assets/tech-icons/10166-icon-service-Machine-Learning.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Batch costs minutes a night and fails to an old table. Online serving costs hours and fails to nothing.",
+        "Run the batch more often before you build an endpoint."
+      ],
+      "makesIrrelevant": "A stored answer makes autoscaling, warm-up and latency targets unnecessary."
+    },
+    {
+      "concern": "Model monitoring",
+      "steps": [
+        "watch"
+      ],
+      "selfHosted": [
+        {
+          "name": "Evidently",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Grafana",
+          "icon": "assets/tech-icons/grafana.png"
+        },
+        {
+          "name": "Great Expectations",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "SageMaker Model Monitor",
+            "icon": "assets/tech-icons/Arch_Amazon-SageMaker-AI_64.png"
+          },
+          {
+            "name": "CloudWatch",
+            "icon": "assets/tech-icons/Arch_Amazon-CloudWatch_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Vertex AI Model Monitoring",
+            "icon": "assets/tech-icons/AIMachineLearning-512-color.png"
+          },
+          {
+            "name": "Cloud Monitoring",
+            "icon": "assets/tech-icons/Operations-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Machine Learning",
+            "icon": "assets/tech-icons/10166-icon-service-Machine-Learning.svg"
+          },
+          {
+            "name": "Azure Monitor",
+            "icon": "assets/tech-icons/00001-icon-service-Monitor.svg"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Drift tools watch inputs. Only a join with what happened sees concept drift.",
+        "With few rows a plain query beats a statistical index."
+      ],
+      "makesIrrelevant": "Logged answers and arrivals replace most drift dashboards."
+    },
+    {
+      "concern": "Operational store and screen (this design: Lakebase + Databricks Apps)",
+      "steps": [
+        "screen",
+        "correct"
+      ],
+      "selfHosted": [
+        {
+          "name": "PostgreSQL",
+          "icon": "assets/tech-icons/postgresql.png"
+        },
+        {
+          "name": "Streamlit",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "FastAPI",
+          "icon": "assets/tech-icons/tech.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Aurora PostgreSQL",
+            "icon": "assets/tech-icons/Arch_Amazon-Aurora_64.png"
+          },
+          {
+            "name": "App Runner",
+            "icon": "assets/tech-icons/Arch_AWS-App-Runner_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "AlloyDB",
+            "icon": "assets/tech-icons/Databases-512-color.png"
+          },
+          {
+            "name": "Cloud Run",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Azure Database for PostgreSQL",
+            "icon": "assets/tech-icons/02827-icon-service-Azure-Database-PostgreSQL-Server-Group.svg"
+          },
+          {
+            "name": "App Service",
+            "icon": "assets/tech-icons/00046-icon-service-App-Service-Plans.svg"
+          },
+          {
+            "name": "Power Apps",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ]
+      },
+      "tradeoff": [
+        "Close to the tables and signed in by default, but it shares the platform's outages and has no service level found for apps.",
+        "A plain PostgreSQL and web app suits outsiders and round-the-clock use."
+      ],
+      "makesIrrelevant": "Synced tables remove the nightly copy program."
+    },
+    {
+      "concern": "Sending results back",
+      "steps": [
+        "sendback",
+        "degrade"
+      ],
+      "selfHosted": [
+        {
+          "name": "Apache Airflow",
+          "icon": "assets/tech-icons/airflow.png"
+        },
+        {
+          "name": "Airbyte",
+          "icon": "assets/tech-icons/tech.png"
+        },
+        {
+          "name": "Temporal",
+          "icon": "assets/tech-icons/temporal.png"
+        }
+      ],
+      "cloud": {
+        "aws": [
+          {
+            "name": "Amazon AppFlow",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Lambda",
+            "icon": "assets/tech-icons/Arch_AWS-Lambda_64.png"
+          }
+        ],
+        "gcp": [
+          {
+            "name": "Application Integration",
+            "icon": "assets/tech-icons/tech.png"
+          },
+          {
+            "name": "Cloud Functions",
+            "icon": "assets/tech-icons/ServerlessComputing-512-color.png"
+          }
+        ],
+        "azure": [
+          {
+            "name": "Logic Apps",
+            "icon": "assets/tech-icons/10363-icon-service-Logic-Apps-Custom-Connector.svg"
+          },
+          {
+            "name": "Azure Data Factory",
+            "icon": "assets/tech-icons/tech.png"
+          }
+        ]
+      },
+      "tradeoff": [
+        "A reverse-ETL product brings connectors and retries. The agreement about who owns the field is still yours.",
+        "One field and one job are easy to own. Ten targets justify a tool."
+      ],
+      "makesIrrelevant": "A connection object in the catalog keeps the target's password out of the code."
+    }
+  ],
+  "interviewScript": [
+    {
+      "phase": "Scope",
+      "time": "0-5 min",
+      "say": [
+        "Ask what is decided with the number, by whom and at what hour.",
+        "Ask what people do today without it."
+      ]
+    },
+    {
+      "phase": "Baseline and honesty",
+      "time": "5-14 min",
+      "say": [
+        "Show the leaking model, then the point-in-time join.",
+        "Put the plain average beside the model and cut the scope to where it wins."
+      ]
+    },
+    {
+      "phase": "Run and replace",
+      "time": "14-24 min",
+      "say": [
+        "Choose the nightly table and name its failure mode.",
+        "Move the alias, then ask who did not notice."
+      ]
+    },
+    {
+      "phase": "Watch and correct",
+      "time": "24-36 min",
+      "say": [
+        "Explain lean and miss with the cancellation trial.",
+        "Let two people save at once, and say what UPDATE 0 means."
+      ]
+    },
+    {
+      "phase": "Edges",
+      "time": "36-45 min",
+      "say": [
+        "Compare three numbers before writing to Salesforce.",
+        "Take the platform away and walk through the quay's afternoon."
+      ]
+    }
+  ],
+  "levelVariants": [
+    {
+      "level": "Mid-level",
+      "expectations": [
+        "Separates training from scoring and stores results with a version.",
+        "Chooses batch or online with a reason.",
+        "Uses a transactional database for corrections."
+      ]
+    },
+    {
+      "level": "Senior",
+      "expectations": [
+        "Spots leakage, and insists on a baseline and a held-back period.",
+        "Designs monitoring against outcomes, with a rule for withdrawal.",
+        "Handles concurrent edits and ambiguous failures."
+      ]
+    },
+    {
+      "level": "Staff / Architect",
+      "expectations": [
+        "Keeps an inventory of callers and decides who approves.",
+        "Assigns one writer per fact across three systems.",
+        "Decides which applications must not live on the data platform, and can defend it."
+      ]
+    }
+  ],
+  "followUps": [
+    "Hauliers want the forecast in their own systems. What do you share, and what do you promise?",
+    "How would you test a new model on live crossings without the quay seeing two numbers?",
+    "Corrections are often better than the model. How do you learn from them without learning the quay's habits?",
+    "The quay asks for updates every ten minutes on stormy days. What changes?",
+    "The owner leaves the company. What must the successor find?"
+  ],
+  "toProbeFurther": {
+    "links": [
+      {
+        "id": "dbx-pit",
+        "group": "Training and registry",
+        "groupDescription": "Honest examples, recorded attempts and approved versions.",
+        "title": "Point-in-time feature joins",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/machine-learning/feature-store/time-series",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Avoiding data leakage with the right night."
+      },
+      {
+        "id": "dbx-tracking",
+        "group": "Training and registry",
+        "groupDescription": "Honest examples, recorded attempts and approved versions.",
+        "title": "Track model development using MLflow",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/mlflow/tracking",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Runs, parameters and metrics."
+      },
+      {
+        "id": "mlflow-autolog",
+        "group": "Training and registry",
+        "groupDescription": "Honest examples, recorded attempts and approved versions.",
+        "title": "Automatic logging",
+        "url": "https://mlflow.org/docs/latest/ml/tracking/autolog/",
+        "source": "MLflow",
+        "type": "Docs",
+        "why": "What is recorded without asking, and on which rows."
+      },
+      {
+        "id": "dbx-model-lifecycle",
+        "group": "Training and registry",
+        "groupDescription": "Honest examples, recorded attempts and approved versions.",
+        "title": "Manage model lifecycle in Unity Catalog",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/machine-learning/manage-model-lifecycle/",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Versions, aliases and dependencies."
+      },
+      {
+        "id": "dbx-update-endpoint",
+        "group": "Serving and monitoring",
+        "groupDescription": "Answers, versions and the comparison with reality.",
+        "title": "Update an endpoint's configuration",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/machine-learning/model-serving/update-endpoint-configuration",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Why READY does not mean updated."
+      },
+      {
+        "id": "dbx-multi-model",
+        "group": "Serving and monitoring",
+        "groupDescription": "Answers, versions and the comparison with reality.",
+        "title": "Serve multiple models to an endpoint",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/machine-learning/model-serving/serve-multiple-models-to-serving-endpoint",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "The header that names the version."
+      },
+      {
+        "id": "dbx-serving-cost",
+        "group": "Serving and monitoring",
+        "groupDescription": "Answers, versions and the comparison with reality.",
+        "title": "Monitor model serving costs",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/admin/system-tables/model-serving-cost",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Finding forgotten callers on the bill."
+      },
+      {
+        "id": "dbx-profiling",
+        "group": "Serving and monitoring",
+        "groupDescription": "Answers, versions and the comparison with reality.",
+        "title": "Data profiling",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/data-governance/unity-catalog/data-quality-monitoring/data-profiling/",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Drift against a baseline table."
+      },
+      {
+        "id": "dbx-table-history",
+        "group": "Serving and monitoring",
+        "groupDescription": "Answers, versions and the comparison with reality.",
+        "title": "Work with table history",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/tables/history",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Why seven days of history is no archive."
+      },
+      {
+        "id": "dbx-synced-tables",
+        "group": "Operational data and apps",
+        "groupDescription": "Corrections, simultaneous edits and the app's identity.",
+        "title": "Serve lakehouse data with synced tables",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/oltp/projects/sync-tables",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Copies in Lakebase, and how they are swapped."
+      },
+      {
+        "id": "dbx-scale-zero",
+        "group": "Operational data and apps",
+        "groupDescription": "Corrections, simultaneous edits and the app's identity.",
+        "title": "Scale to zero in Lakebase",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/oltp/projects/scale-to-zero",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "What a sleeping database forgets."
+      },
+      {
+        "id": "pg-isolation",
+        "group": "Operational data and apps",
+        "groupDescription": "Corrections, simultaneous edits and the app's identity.",
+        "title": "Transaction isolation",
+        "url": "https://www.postgresql.org/docs/18/transaction-iso.html",
+        "source": "PostgreSQL",
+        "type": "Docs",
+        "why": "What the second update sees."
+      },
+      {
+        "id": "pg-locking",
+        "group": "Operational data and apps",
+        "groupDescription": "Corrections, simultaneous edits and the app's identity.",
+        "title": "Explicit locking",
+        "url": "https://www.postgresql.org/docs/18/explicit-locking.html",
+        "source": "PostgreSQL",
+        "type": "Docs",
+        "why": "SELECT FOR UPDATE and its limits."
+      },
+      {
+        "id": "dbx-app-auth",
+        "group": "Operational data and apps",
+        "groupDescription": "Corrections, simultaneous edits and the app's identity.",
+        "title": "Configure authorization in a Databricks app",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/dev-tools/databricks-apps/auth",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "The app's identity and the person's."
+      },
+      {
+        "id": "dbx-app-zero",
+        "group": "Operational data and apps",
+        "groupDescription": "Corrections, simultaneous edits and the app's identity.",
+        "title": "Zero-downtime deployments",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/dev-tools/databricks-apps/zero-downtime-deployments",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Health checks and shutdown."
+      },
+      {
+        "id": "dbx-http",
+        "group": "Edges",
+        "groupDescription": "Other systems, and a day without the platform.",
+        "title": "Connect to external HTTP services",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/query-federation/http",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Calling another system without holding its password."
+      },
+      {
+        "id": "dbx-external-lineage",
+        "group": "Edges",
+        "groupDescription": "Other systems, and a day without the platform.",
+        "title": "External lineage",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/data-governance/unity-catalog/external-lineage",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "Drawing the line to a system the catalog cannot see."
+      },
+      {
+        "id": "dbx-dr",
+        "group": "Edges",
+        "groupDescription": "Other systems, and a day without the platform.",
+        "title": "Disaster recovery",
+        "url": "https://learn.microsoft.com/en-us/azure/databricks/admin/disaster-recovery",
+        "source": "Microsoft Learn",
+        "type": "Docs",
+        "why": "What has to be copied, and how."
+      }
+    ]
+  },
+  "highLevelArchitecture": {
+    "nodes": [
+      {
+        "id": "Quay",
+        "label": "Quay Staff",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "About forty people who plan lanes and shifts from four in the morning."
+      },
+      {
+        "id": "Sales",
+        "label": "Freight Sellers",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Promise deck space to hauliers, often by telephone."
+      },
+      {
+        "id": "Owner",
+        "label": "Forecast Owner (Head of Freight)",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Approves each model version and decides when the forecast is withdrawn."
+      },
+      {
+        "id": "Scientist",
+        "label": "Data Scientist",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Tries methods freely, as long as every attempt is recorded."
+      },
+      {
+        "id": "Bookings",
+        "label": "Cleaned Bookings",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "One row per lorry and crossing, ready at 01:30."
+      },
+      {
+        "id": "Counts",
+        "label": "Nightly Booking Counts",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "What was booked for each crossing on each night. It cannot be rebuilt later."
+      },
+      {
+        "id": "Arrivals",
+        "label": "Arrival Counts",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "What actually came, counted at the quay."
+      },
+      {
+        "id": "MLflow",
+        "label": "MLflow Experiments",
+        "type": "observability",
+        "category": "ops",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Settings, data, code and both misses for every attempt."
+      },
+      {
+        "id": "Train",
+        "label": "Training Job",
+        "type": "worker",
+        "category": "compute",
+        "traits": [],
+        "description": "Production code from a repository that trains and registers a version."
+      },
+      {
+        "id": "Registry",
+        "label": "Model Registry (Unity Catalog)",
+        "type": "service",
+        "category": "control",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Versions of the model, and the alias Champion on the approved one."
+      },
+      {
+        "id": "Score",
+        "label": "Nightly Scoring Job",
+        "type": "worker",
+        "category": "compute",
+        "traits": [
+          "idempotent"
+        ],
+        "description": "Loads Champion at 02:00 and writes answers for 14 days."
+      },
+      {
+        "id": "Endpoint",
+        "label": "Model Serving Endpoint",
+        "type": "model",
+        "category": "compute",
+        "traits": [],
+        "description": "Answers one question at a time and keeps the version it was given."
+      },
+      {
+        "id": "Answers",
+        "label": "Forecast Answers (append-only)",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Every answer with version, time and inputs."
+      },
+      {
+        "id": "Latest",
+        "label": "Current Forecast",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "derived"
+        ],
+        "description": "The newest answer per crossing, with its date."
+      },
+      {
+        "id": "Monitor",
+        "label": "Miss & Lean Monitor",
+        "type": "observability",
+        "category": "ops",
+        "traits": [],
+        "description": "Compares stored answers with arrivals, three days ahead."
+      },
+      {
+        "id": "Lakebase",
+        "label": "Lakebase (Postgres)",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Synced copy of the forecast, and the table of corrections."
+      },
+      {
+        "id": "App",
+        "label": "Quay Screen (Databricks App)",
+        "type": "service",
+        "category": "compute",
+        "traits": [
+          "stateless"
+        ],
+        "description": "Shows forecast and corrections side by side and saves who changed what."
+      },
+      {
+        "id": "Web",
+        "label": "External Web App",
+        "type": "external",
+        "category": "boundary",
+        "traits": [],
+        "description": "An application outside Databricks with its own sign-in."
+      },
+      {
+        "id": "Back",
+        "label": "Corrections Reader",
+        "type": "worker",
+        "category": "async",
+        "traits": [],
+        "description": "Carries corrections back into the tables at 01:00."
+      },
+      {
+        "id": "Send",
+        "label": "Send-Back Job",
+        "type": "worker",
+        "category": "async",
+        "traits": [
+          "idempotent"
+        ],
+        "description": "Writes the expected free deck into Salesforce after comparing three numbers."
+      },
+      {
+        "id": "Sent",
+        "label": "Sent-Values Memory",
+        "type": "database",
+        "category": "state",
+        "traits": [
+          "stateful"
+        ],
+        "description": "What was sent, when, and whether it was accepted."
+      },
+      {
+        "id": "CRM",
+        "label": "Salesforce",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Where sellers work. Has one field for the forecast and one for promises."
+      },
+      {
+        "id": "CheckIn",
+        "label": "Lorry Check-In (Booking System)",
+        "type": "external",
+        "category": "boundary",
+        "traits": [
+          "stateful"
+        ],
+        "description": "Own database and people on duty around the clock."
+      },
+      {
+        "id": "Paper",
+        "label": "Noon Export",
+        "type": "object-storage",
+        "category": "state",
+        "traits": [],
+        "description": "The next two days on paper, for the hour when nothing answers."
+      },
+      {
+        "id": "Duty",
+        "label": "Engineer on Duty",
+        "type": "actor",
+        "category": "boundary",
+        "traits": [],
+        "description": "Gets a message when the forecast is late or old."
+      }
+    ],
+    "links": [
+      {
+        "id": "bookings-counts",
+        "from": "Bookings",
+        "to": "Counts",
+        "label": "snapshot each night"
+      },
+      {
+        "id": "counts-train",
+        "from": "Counts",
+        "to": "Train",
+        "label": "as known then"
+      },
+      {
+        "id": "arrivals-train",
+        "from": "Arrivals",
+        "to": "Train",
+        "label": "what came"
+      },
+      {
+        "id": "sci-mlflow",
+        "from": "Scientist",
+        "to": "MLflow",
+        "label": "log every attempt"
+      },
+      {
+        "id": "train-mlflow",
+        "from": "Train",
+        "to": "MLflow",
+        "label": "both misses"
+      },
+      {
+        "id": "train-registry",
+        "from": "Train",
+        "to": "Registry",
+        "label": "new version"
+      },
+      {
+        "id": "owner-registry",
+        "from": "Owner",
+        "to": "Registry",
+        "label": "approve, move Champion"
+      },
+      {
+        "id": "registry-score",
+        "from": "Registry",
+        "to": "Score",
+        "label": "load Champion"
+      },
+      {
+        "id": "counts-score",
+        "from": "Counts",
+        "to": "Score",
+        "label": "tonight's inputs"
+      },
+      {
+        "id": "score-answers",
+        "from": "Score",
+        "to": "Answers",
+        "label": "append"
+      },
+      {
+        "id": "answers-latest",
+        "from": "Answers",
+        "to": "Latest",
+        "label": "newest per crossing"
+      },
+      {
+        "id": "registry-endpoint",
+        "from": "Registry",
+        "to": "Endpoint",
+        "label": "fixed version"
+      },
+      {
+        "id": "endpoint-quay",
+        "from": "Endpoint",
+        "to": "Quay",
+        "label": "number at the gate"
+      },
+      {
+        "id": "answers-monitor",
+        "from": "Answers",
+        "to": "Monitor",
+        "label": "given 3 days ahead"
+      },
+      {
+        "id": "arrivals-monitor",
+        "from": "Arrivals",
+        "to": "Monitor",
+        "label": "what came"
+      },
+      {
+        "id": "monitor-owner",
+        "from": "Monitor",
+        "to": "Owner",
+        "label": "over the limit"
+      },
+      {
+        "id": "latest-lakebase",
+        "from": "Latest",
+        "to": "Lakebase",
+        "label": "synced table"
+      },
+      {
+        "id": "app-lakebase",
+        "from": "App",
+        "to": "Lakebase",
+        "label": "read, save correction"
+      },
+      {
+        "id": "app-quay",
+        "from": "App",
+        "to": "Quay",
+        "label": "forecast + corrections"
+      },
+      {
+        "id": "lakebase-back",
+        "from": "Lakebase",
+        "to": "Back",
+        "label": "read at 01:00"
+      },
+      {
+        "id": "back-counts",
+        "from": "Back",
+        "to": "Counts",
+        "label": "corrections as input"
+      },
+      {
+        "id": "latest-send",
+        "from": "Latest",
+        "to": "Send",
+        "label": "tonight's number"
+      },
+      {
+        "id": "send-sent",
+        "from": "Send",
+        "to": "Sent",
+        "label": "intent, then result"
+      },
+      {
+        "id": "send-crm",
+        "from": "Send",
+        "to": "CRM",
+        "label": "read field, then upsert"
+      },
+      {
+        "id": "crm-sales",
+        "from": "CRM",
+        "to": "Sales",
+        "label": "free deck"
+      },
+      {
+        "id": "sales-crm",
+        "from": "Sales",
+        "to": "CRM",
+        "label": "promise, own field"
+      },
+      {
+        "id": "latest-paper",
+        "from": "Latest",
+        "to": "Paper",
+        "label": "12:00 each day"
+      },
+      {
+        "id": "paper-quay",
+        "from": "Paper",
+        "to": "Quay",
+        "label": "printed list"
+      },
+      {
+        "id": "checkin-quay",
+        "from": "CheckIn",
+        "to": "Quay",
+        "label": "lorry is here"
+      },
+      {
+        "id": "checkin-arrivals",
+        "from": "CheckIn",
+        "to": "Arrivals",
+        "label": "counted nightly"
+      },
+      {
+        "id": "score-duty",
+        "from": "Score",
+        "to": "Duty",
+        "label": "not done by 05:00"
+      }
+    ],
+    "types": [
+      {
+        "id": "learn",
+        "label": "Learning",
+        "nodes": [
+          "Counts",
+          "Arrivals",
+          "MLflow",
+          "Train",
+          "Registry"
+        ]
+      },
+      {
+        "id": "run",
+        "label": "Running",
+        "nodes": [
+          "Score",
+          "Answers",
+          "Latest",
+          "Endpoint",
+          "Monitor"
+        ]
+      },
+      {
+        "id": "apps",
+        "label": "Applications",
+        "nodes": [
+          "Lakebase",
+          "App",
+          "Back",
+          "Send",
+          "Sent",
+          "Paper"
+        ]
+      }
+    ]
+  }
+}
