@@ -351,7 +351,8 @@
         "before": "Guesses from experience.",
         "after": "A useful number each morning.",
         "newRisk": "Nobody can explain, repeat, correct or retire it."
-      }
+      },
+      "aiVisual": "assets/generated/ai-visuals/steps/01-naive.jpg"
     },
     {
       "id": "learn",
@@ -397,7 +398,8 @@
               "Counts",
               "MLflow"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-learn-opt1.jpg"
         },
         {
           "name": "AI function in SQL (ai_forecast)",
@@ -432,7 +434,8 @@
             "highlight": [
               "Latest"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-learn-opt2.jpg"
         },
         {
           "name": "Plain average only",
@@ -466,7 +469,8 @@
             "highlight": [
               "Arrivals"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-learn-opt3.jpg"
         }
       ],
       "decisionPrompt": "Your model misses by 0.1 lorries on weeks it has never seen. Do you celebrate?",
@@ -590,7 +594,8 @@
               "Score",
               "Answers"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-serve-opt1.jpg"
         },
         {
           "name": "Serving endpoint",
@@ -616,7 +621,8 @@
             "highlight": [
               "Endpoint"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-serve-opt2.jpg"
         },
         {
           "name": "ai_query from SQL",
@@ -652,7 +658,8 @@
             "highlight": [
               "Endpoint"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-serve-opt3.jpg"
         }
       ],
       "decisionPrompt": "Which input to this forecast exists only at the moment of the question?",
@@ -895,7 +902,8 @@
         "dbx-update-endpoint",
         "dbx-multi-model",
         "dbx-model-lifecycle"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/04-promote.jpg"
     },
     {
       "id": "watch",
@@ -1107,7 +1115,8 @@
       "probeLinks": [
         "dbx-profiling",
         "dbx-table-history"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/05-watch.jpg"
     },
     {
       "id": "screen",
@@ -1151,7 +1160,8 @@
               "Lakebase",
               "App"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-screen-opt1.jpg"
         },
         {
           "name": "App writing to an analytical table",
@@ -1181,7 +1191,8 @@
             "highlight": [
               "App"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-screen-opt2.jpg"
         },
         {
           "name": "Web application outside Databricks",
@@ -1215,7 +1226,8 @@
             "highlight": [
               "Web"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-screen-opt3.jpg"
         }
       ],
       "decisionPrompt": "The forecast says 1,980 m and the quay knows it is 2,070 m. Where is the 2,070 stored, and who may overwrite it?",
@@ -1465,7 +1477,8 @@
       "probeLinks": [
         "pg-isolation",
         "pg-locking"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/07-correct.jpg"
     },
     {
       "id": "sendback",
@@ -1675,7 +1688,8 @@
       "probeLinks": [
         "dbx-http",
         "dbx-external-lineage"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/08-sendback.jpg"
     },
     {
       "id": "degrade",
@@ -1795,7 +1809,8 @@
       },
       "probeLinks": [
         "dbx-dr"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/09-degrade.jpg"
     }
   ],
   "finalDesign": {
@@ -1858,7 +1873,8 @@
         "score-duty"
       ],
       "caption": "The model learns from counts, answers every night, is judged by arrivals and corrected by people."
-    }
+    },
+    "aiVisual": "assets/generated/ai-visuals/final-design.jpg"
   },
   "satisfies": {
     "functional": [
@@ -2965,5 +2981,13 @@
         ]
       }
     ]
-  }
+  },
+  "assets": {
+    "icon": "icon.png"
+  },
+  "aiVisuals": {
+    "requirements": "assets/generated/ai-visuals/requirements.jpg",
+    "capacity": "assets/generated/ai-visuals/capacity.jpg"
+  },
+  "explainerComic": "assets/generated/comic/interview-comic.jpg"
 }

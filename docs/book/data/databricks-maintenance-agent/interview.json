@@ -410,7 +410,8 @@
         "before": "Folders and telephone calls.",
         "after": "Answers in plain words.",
         "newRisk": "Old pages, wide rights and no proof."
-      }
+      },
+      "aiVisual": "assets/generated/ai-visuals/steps/01-naive.jpg"
     },
     {
       "id": "documents",
@@ -454,7 +455,8 @@
             "highlight": [
               "Register"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-documents-opt1.jpg"
         },
         {
           "name": "Index everything, rank by date",
@@ -482,7 +484,8 @@
             "highlight": [
               "Index"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-documents-opt2.jpg"
         },
         {
           "name": "Point a ready-made agent at the folder",
@@ -512,7 +515,8 @@
             "highlight": [
               "Genie"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-documents-opt3.jpg"
         }
       ],
       "decisionPrompt": "Three versions of one instruction answer the question equally well. Which component knows which one is in force?",
@@ -695,7 +699,8 @@
       "probeLinks": [
         "dbx-ai-parse",
         "dbx-ai-extract"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/03-extract.jpg"
     },
     {
       "id": "search",
@@ -740,7 +745,8 @@
               "Index",
               "Search"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-search-opt1.jpg"
         },
         {
           "name": "Genie Agent over governed files",
@@ -771,7 +777,8 @@
             "highlight": [
               "Genie"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-search-opt2.jpg"
         },
         {
           "name": "Search where the documents live",
@@ -804,7 +811,8 @@
             "highlight": [
               "UC"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-search-opt3.jpg"
         }
       ],
       "decisionPrompt": "The source table hides a page from apprentices. Does the index built from it hide the page too?",
@@ -939,7 +947,8 @@
               "Genie",
               "Agent"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-build-opt1.jpg"
         },
         {
           "name": "Everything in code",
@@ -980,7 +989,8 @@
             "highlight": [
               "Agent"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-build-opt2.jpg"
         },
         {
           "name": "A supervisor of several agents",
@@ -1023,7 +1033,8 @@
               "Agent",
               "Genie"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/05-build-opt3.jpg"
         }
       ],
       "decisionPrompt": "The product you chose becomes legacy in nine months. What do you still own?",
@@ -1337,7 +1348,8 @@
         "dbx-agent-auth",
         "dbx-agent-cli",
         "dbx-custom-mcp"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/06-rights.jpg"
     },
     {
       "id": "act",
@@ -1562,7 +1574,8 @@
         "mcp-tools",
         "dbx-custom-mcp",
         "dbx-agent-server"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/07-act.jpg"
     },
     {
       "id": "judge",
@@ -1672,7 +1685,8 @@
         "dbx-scorers",
         "dbx-align",
         "sklearn-kappa"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/08-judge.jpg"
     },
     {
       "id": "operate",
@@ -1793,7 +1807,8 @@
         "dbx-gw-usage",
         "dbx-gw-suspend",
         "dbx-gw-limits"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/09-operate.jpg"
     }
   ],
   "finalDesign": {
@@ -1858,7 +1873,8 @@
         "judge-foreman"
       ],
       "caption": "Documents on one side, limits on the other, and the model in the smallest possible place between them."
-    }
+    },
+    "aiVisual": "assets/generated/ai-visuals/final-design.jpg"
   },
   "satisfies": {
     "functional": [
@@ -2962,5 +2978,13 @@
         ]
       }
     ]
-  }
+  },
+  "assets": {
+    "icon": "icon.png"
+  },
+  "aiVisuals": {
+    "requirements": "assets/generated/ai-visuals/requirements.jpg",
+    "capacity": "assets/generated/ai-visuals/capacity.jpg"
+  },
+  "explainerComic": "assets/generated/comic/interview-comic.jpg"
 }

@@ -361,7 +361,8 @@
         "before": "Numbers typed by hand.",
         "after": "Tables filled every night.",
         "newRisk": "The chain depends on people, clocks and luck."
-      }
+      },
+      "aiVisual": "assets/generated/ai-visuals/steps/01-naive.jpg"
     },
     {
       "id": "ingest",
@@ -404,7 +405,8 @@
             "highlight": [
               "Copy"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-ingest-opt1.jpg"
         },
         {
           "name": "Managed connector on the database log",
@@ -438,7 +440,8 @@
             "highlight": [
               "CDC"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-ingest-opt2.jpg"
         },
         {
           "name": "Managed query-based connector",
@@ -472,7 +475,8 @@
             "highlight": [
               "Connect"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/02-ingest-opt3.jpg"
         }
       ],
       "decisionPrompt": "A lorry is cancelled on Friday by deleting its row. On Monday it is still in your copy. Where was the cancellation all that time?",
@@ -685,7 +689,8 @@
             "highlight": [
               "Pipe"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-transform-opt1.jpg"
         },
         {
           "name": "Python in Lakeflow Jobs",
@@ -722,7 +727,8 @@
             "highlight": [
               "PyJob"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-transform-opt2.jpg"
         },
         {
           "name": "dbt project",
@@ -759,7 +765,8 @@
             "highlight": [
               "Dbt"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/03-transform-opt3.jpg"
         }
       ],
       "decisionPrompt": "The pipeline's numbers are right and its cost has quadrupled. Nobody changed the pipeline. Where do you look?",
@@ -899,7 +906,8 @@
             "highlight": [
               "Quar"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-quality-opt1.jpg"
         },
         {
           "name": "Expectations in the pipeline only",
@@ -928,7 +936,8 @@
               "Pipe",
               "Watch"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-quality-opt2.jpg"
         },
         {
           "name": "Monitoring only",
@@ -963,7 +972,8 @@
             "highlight": [
               "Watch"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/04-quality-opt3.jpg"
         }
       ],
       "decisionPrompt": "Four of tonight's 103 lorries have no length. What should the quay see at four in the morning, and who should see the four?",
@@ -1153,7 +1163,8 @@
         "before": "Names for layers.",
         "after": "A written promise per table, with a notice period.",
         "newRisk": "Two correct tools can still count the same table differently."
-      }
+      },
+      "aiVisual": "assets/generated/ai-visuals/steps/05-promise.jpg"
     },
     {
       "id": "define",
@@ -1203,7 +1214,8 @@
               "Metric",
               "Compare"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-define-opt1.jpg"
         },
         {
           "name": "A finished gold table per number",
@@ -1236,7 +1248,8 @@
             "highlight": [
               "Gold"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-define-opt2.jpg"
         },
         {
           "name": "A formula in each tool",
@@ -1268,7 +1281,8 @@
               "Dash",
               "BI"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/06-define-opt3.jpg"
         }
       ],
       "decisionPrompt": "Both reports read the same table and show 84% and 90%. What do you compare first?",
@@ -1497,7 +1511,8 @@
         "dbx-permissions",
         "dbx-filters-masks",
         "azure-shared-key"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/07-access.jpg"
     },
     {
       "id": "release",
@@ -1551,7 +1566,8 @@
               "Release",
               "Jobs"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/08-release-opt1.jpg"
         },
         {
           "name": "Releases from a laptop",
@@ -1586,7 +1602,8 @@
             "highlight": [
               "Engineer"
             ]
-          }
+          },
+          "aiVisual": "assets/generated/ai-visuals/steps/08-release-opt2.jpg"
         }
       ],
       "decisionPrompt": "The repository is right and production is wrong. How do you find out in five minutes and not in three hours?",
@@ -2019,7 +2036,8 @@
         "dbx-repair",
         "dbx-merge",
         "dbx-jobs-tables"
-      ]
+      ],
+      "aiVisual": "assets/generated/ai-visuals/steps/09-repair.jpg"
     }
   ],
   "finalDesign": {
@@ -2085,7 +2103,8 @@
         "eng-jobs"
       ],
       "caption": "Bookings become cleaned, promised and defined numbers, while catalog, release path and repair cards hold for every table on the way."
-    }
+    },
+    "aiVisual": "assets/generated/ai-visuals/final-design.jpg"
   },
   "satisfies": {
     "functional": [
@@ -3317,5 +3336,13 @@
         ]
       }
     ]
-  }
+  },
+  "assets": {
+    "icon": "icon.png"
+  },
+  "aiVisuals": {
+    "requirements": "assets/generated/ai-visuals/requirements.jpg",
+    "capacity": "assets/generated/ai-visuals/capacity.jpg"
+  },
+  "explainerComic": "assets/generated/comic/interview-comic.jpg"
 }
